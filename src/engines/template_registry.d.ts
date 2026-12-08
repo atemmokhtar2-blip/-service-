@@ -8,6 +8,10 @@ export type TemplateDefinition = {
   readonly description: string;
   readonly provisionUrlEnv: string;
   readonly contractVersion: number;
+  // Template source repository whose default-branch head is recorded as the
+  // version a customer's instance was running when an edit was requested.
+  readonly repo?: string;
+  readonly branch?: string;
   readonly readiness: ReadinessPolicy;
   readonly requiresPrimaryAdmin: boolean;
   readonly acceptLegacyResponse: boolean;

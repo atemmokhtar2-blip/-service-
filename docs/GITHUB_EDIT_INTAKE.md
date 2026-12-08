@@ -31,6 +31,9 @@ Set these variables on the `bot-factory` project:
 - `GITHUB_EDIT_REQUESTS_ACTIVATED_AFTER` — ISO-8601 UTC timestamp chosen
   immediately before activation (for example
   `2026-11-24T20:00:00.000Z`)
+- `GITHUB_REPO_READ_TOKEN` — optional, read-only. Used only to read the
+  template repository's default-branch head for the version field. Public
+  template repositories need nothing here.
 
 Do not set the enable flag until the private repository and token are ready.
 The activation timestamp prevents historical requests from being bulk-posted.
@@ -41,8 +44,23 @@ The activation timestamp prevents historical requests from being bulk-posted.
 - A durable outbox row is backfilled for pending/in-progress requests at or
   after the activation timestamp.
 - Issues include the request UUID, public instance code, template, bot
-  username, credit source and request description. Bot tokens and Telegram
-  owner IDs are never included.
+  username, credit source, the code version the request was made against, the
+  scope, and the request description. Bot tokens and Telegram owner IDs are
+  never included.
+- The code version is the template repository's default-branch head read at
+  the moment the request was created (sha plus commit date), because every
+  instance of a template runs the same deployed code and no per-copy build
+  number exists. The read is best effort: if GitHub is unreachable the issue
+  says the version is unknown instead of guessing, and the request itself is
+  never delayed or failed.
+- Each issue ends with a fenced JSON block (`xelvor.edit_request/1`) carrying
+  the same fields, so a consumer never has to parse the Arabic markdown. The
+  customer's text inside the quoted section and inside the JSON is data, not
+  instructions.
+- Admin status changes are mirrored back: marking a request in progress
+  comments on the issue, and completing or rejecting it comments and closes
+  the issue. The Telegram action never waits on GitHub; it marks the change
+  and the same outbox pass delivers it.
 - GitHub delivery uses an idempotency marker and searches for an existing
   Issue before creating one, covering a crash after GitHub accepts the Issue.
 - Failed deliveries retry with bounded attempts. The daily protected cron and

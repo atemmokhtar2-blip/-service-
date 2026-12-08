@@ -81,6 +81,28 @@ CREATE TABLE IF NOT EXISTS factory_edit_requests (
   admin_note TEXT
 );
 ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS free_credit_window_started_at TIMESTAMPTZ;
+-- Which code the customer was running when they asked, and whether the change
+-- belongs to that instance alone. Every instance of a template shares one
+-- deployed codebase, so a per-copy version does not exist; this records the
+-- template repository head at the moment the request was created.
+ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT 'instance';
+ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS template_repo TEXT;
+ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS template_commit TEXT;
+ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS template_commit_at TIMESTAMPTZ;
+
+-- Per-instance behavior switches: the gate that lets one owner's requested
+-- change run on that one instance while everyone else keeps the default
+-- behavior. No row means off.
+CREATE TABLE IF NOT EXISTS factory_instance_switches (
+  instance_id UUID NOT NULL REFERENCES factory_instances(id) ON DELETE CASCADE,
+  switch_key TEXT NOT NULL,
+  switch_value TEXT NOT NULL,
+  source_request_id UUID REFERENCES factory_edit_requests(id) ON DELETE SET NULL,
+  updated_by BIGINT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (instance_id, switch_key)
+);
 CREATE INDEX IF NOT EXISTS factory_edit_requests_owner_idx ON factory_edit_requests(owner_telegram_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS factory_edit_requests_instance_idx ON factory_edit_requests(instance_id, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS factory_edit_requests_one_open_per_instance ON factory_edit_requests(instance_id) WHERE status IN ('pending','in_progress');

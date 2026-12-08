@@ -2,6 +2,19 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { sql } from "./db.js";
 import { consumeEditCredit, getEditCreditStatus, transitionEditRequest } from "./edit-credit-store.js";
 import { enqueueEditIntakeSafely } from "./edit-intake.js";
+import { markIssueSync } from "./github-edit-intake.js";
+import { escapeHtml } from "./html.js";
+import { buildManagedInstanceText } from "./instance-screen.js";
+import {
+  deleteInstanceSwitch,
+  ensureInstanceSwitchSchema,
+  isValidSwitchKey,
+  listInstanceSwitches,
+  resolveInstanceByPublicCode,
+  setSwitchForPublicCode,
+  switchIsOn,
+} from "./instance-switches.js";
+import { readTemplateVersion, snapshotRequestOrigin } from "./template-version.js";
 import { editMessageText, sendMessage, type InlineButton, type TelegramUser } from "./telegram.js";
 
 const token = () => process.env.FACTORY_BOT_TOKEN ?? "";
@@ -15,10 +28,6 @@ function formatTimeUntil(resetAt: unknown): string {
   if (hours > 0 && minutes > 0) return `${hours} ساعة و${minutes} دقيقة`;
   if (hours > 0) return `${hours} ساعة`;
   return `${minutes} دقيقة`;
-}
-
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]!));
 }
 
 export async function ensureEditSchema(): Promise<void> {
@@ -65,6 +74,14 @@ export async function ensureEditSchema(): Promise<void> {
   await sql`CREATE INDEX IF NOT EXISTS factory_edit_requests_instance_idx ON factory_edit_requests(instance_id, created_at DESC)`;
   await sql`CREATE UNIQUE INDEX IF NOT EXISTS factory_edit_requests_one_open_per_instance ON factory_edit_requests(instance_id) WHERE status IN ('pending','in_progress')`;
   await sql`CREATE TABLE IF NOT EXISTS factory_edit_credit_ledger (id BIGSERIAL PRIMARY KEY, instance_id UUID NOT NULL REFERENCES factory_instances(id) ON DELETE CASCADE, owner_telegram_id BIGINT NOT NULL REFERENCES factory_users(telegram_user_id), delta INTEGER NOT NULL, source TEXT NOT NULL CHECK (source IN ('monthly_free','paid_purchase','admin_adjustment','request_consumption','refund')), reference_id UUID, actor_telegram_id BIGINT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`;
+  // What the request says about the copy it came from: which code version the
+  // customer was running, and whether the change is meant for that instance
+  // alone. Existing rows keep the safe default.
+  await sql`ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT 'instance'`;
+  await sql`ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS template_repo TEXT`;
+  await sql`ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS template_commit TEXT`;
+  await sql`ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS template_commit_at TIMESTAMPTZ`;
+  await ensureInstanceSwitchSchema(sql);
 }
 
 async function ensurePublicCode(instanceId: string, ownerId: number): Promise<string> {
@@ -98,6 +115,8 @@ export async function showManagedInstance(user: TelegramUser, chatId: number, te
   }
   const row = rows[0];
   const code = await ensurePublicCode(String(row.id), user.id);
+  const switches = await listInstanceSwitches(sql, String(row.id));
+  const activeSwitches = Object.entries(switches).filter(([, value]) => switchIsOn(value)).map(([key]) => key);
   const creditRows = await getEditCreditStatus(sql, user.id, String(row.id));
   const credits = creditRows[0] ?? { free_credits: 2, paid_edit_credits: row.paid_edit_credits ?? 0, resets_at: null };
   const free = Number(credits.free_credits);
@@ -108,7 +127,16 @@ export async function showManagedInstance(user: TelegramUser, chatId: number, te
   const status = String(row.status);
   const statusLabel = status === "active" ? "نشطة" : status === "provisioning" ? "قيد التجهيز" : status === "failed" ? "تعذر تشغيلها" : status;
   const heading = status === "active" ? "تم إنشاء نسختك بنجاح" : status === "failed" ? "تعذر إكمال إنشاء نسختك" : "نسختك قيد التجهيز";
-  const text = `<b>${heading}</b>\n\n<b>${escapeHtml(String(row.bot_username ? "@" + row.bot_username : "نسختك"))}</b>\n<code>${code}</code>\n\nالحالة: <b>${statusLabel}</b>\n\n<b>إدارة نسختك</b>\nرصيد التعديل المجاني اليومي: <b>${free}/2</b>\n${escapeHtml(resetLabel)}\nرصيد التعديلات المدفوعة: <b>${paid}</b>\n\nالرصيد المجاني موحّد لكل نسخك، ولا ينتقل المتبقي منه للدورة التالية.`;
+  const text = buildManagedInstanceText({
+    heading,
+    botLabel: String(row.bot_username ? "@" + row.bot_username : "نسختك"),
+    code,
+    statusLabel,
+    free,
+    paid,
+    resetLabel,
+    activeSwitches,
+  });
   const keyboard: InlineButton[][] = [
     [{ text: "⚙️ تعديل على نسختك", callback_data: `edit_start:${row.id}`, style: "success" }],
     [{ text: "شراء تعديلات إضافية", callback_data: `edit_buy:${row.id}` }],
@@ -175,6 +203,10 @@ export async function confirmEditRequest(user: TelegramUser, chatId: number, mes
   }
   let draft = drafts[0];
   const code = await ensurePublicCode(String(draft.instance_id), user.id);
+  // Which code the customer is running at this moment. Best effort and
+  // bounded: a GitHub failure must never cost the customer the credit they
+  // already spent on this request.
+  const templateVersion = await readTemplateVersion(String(draft.template_key));
   const requestId = randomUUID();
   // A conflict or database failure rolls back the request, debit and ledger.
   // Let the webhook retry infrastructure handle errors, including an uncertain
@@ -194,6 +226,11 @@ export async function confirmEditRequest(user: TelegramUser, chatId: number, mes
     return;
   }
   draft = created[0];
+  try {
+    await snapshotRequestOrigin(sql, requestId, templateVersion);
+  } catch (error) {
+    console.error("factory_edit_request_origin_not_recorded", { requestId, errorType: error instanceof Error ? error.name : "unknown" });
+  }
   const paymentSource = String(draft.payment_source);
   const adminIdsRaw = (process.env.FACTORY_ADMIN_IDS ?? "").trim();
   const admins = adminIdsRaw.split(",").map((v) => Number(v.trim())).filter((v) => Number.isSafeInteger(v) && v > 0);
@@ -253,6 +290,9 @@ export async function handleAdminEditAction(admin: TelegramUser, chatId: number,
     return;
   }
   const row = rows[0];
+  // No network here: it only marks the mirrored issue as needing a status
+  // update, and the outbox processor does the comment and close.
+  await markIssueSync(sql, requestId, action);
   const labels: Record<string,string> = { in_progress: "بدأنا تنفيذ التعديل على نسختك.", completed: "اكتمل التعديل على نسختك.", rejected: "تعذر قبول طلب التعديل. أُعيد الرصيد المجاني إذا كان ضمن نافذة الـ24 ساعة الحالية، أو أُعيد الرصيد المدفوع بالكامل." };
   await sendMessage(token(), Number(row.owner_telegram_id), `${labels[action]}\nرمز النسخة: <code>${escapeHtml(String(row.public_code))}</code>`);
   await sendMessage(token(), chatId, action === "completed" ? "تم تسجيل اكتمال الطلب وإبلاغ صاحبه." : action === "rejected" ? "تم رفض الطلب وإبلاغ صاحبه." : "تم تحويل الطلب إلى قيد التنفيذ.");
@@ -278,4 +318,55 @@ export async function grantPaidCredits(admin: TelegramUser, chatId: number, publ
   await sql`INSERT INTO factory_edit_credit_ledger(instance_id, owner_telegram_id, delta, source, actor_telegram_id) VALUES (${rows[0].id}, ${rows[0].owner_telegram_id}, ${amount}, 'paid_purchase', ${admin.id})`;
   await sendMessage(token(), chatId, `تم إضافة ${amount} رصيد تعديل مدفوع للنسخة <code>${escapeHtml(publicCode)}</code>.`);
   await sendMessage(token(), Number(rows[0].owner_telegram_id), `تم إضافة ${amount} رصيد تعديل مدفوع إلى نسختك. رمز النسخة: <code>${escapeHtml(publicCode)}</code>`);
+}
+
+// Per-instance switches, set by the owner from Telegram when an edit is
+// deployed behind one. The public code identifies the instance; the admin id
+// is what authorizes the change.
+export async function setInstanceSwitchFromAdmin(admin: TelegramUser, chatId: number, args: string[]): Promise<void> {
+  const allowed = (process.env.FACTORY_ADMIN_IDS ?? "").split(",").some((value) => value.trim() === String(admin.id));
+  if (!allowed) {
+    await sendMessage(token(), chatId, "الأمر ده للإدارة فقط.");
+    return;
+  }
+  const publicCode = String(args[0] ?? "").trim().toUpperCase();
+  if (!publicCode) {
+    await sendMessage(token(), chatId, "الصيغة: <code>/switch XV-CODE key=on</code>\nأو <code>/switch XV-CODE</code> لعرض المفاتيح، أو <code>key=delete</code> لشيل مفتاح.");
+    return;
+  }
+  const target = await resolveInstanceByPublicCode(sql, publicCode);
+  if (!target) {
+    await sendMessage(token(), chatId, "مفيش نسخة بالرمز ده.");
+    return;
+  }
+  const assignment = String(args[1] ?? "").trim();
+  if (!assignment) {
+    const switches = await listInstanceSwitches(sql, target.instanceId);
+    const entries = Object.entries(switches);
+    const body = entries.length
+      ? entries.map(([key, value]) => `<code>${escapeHtml(key)}</code> = <b>${escapeHtml(value)}</b>`).join("\n")
+      : "مفيش أي مفتاح على النسخة دي، يعني النسخة بتشتغل بالكود الأساسي زي ما هو.";
+    await sendMessage(token(), chatId, `<b>مفاتيح النسخة</b> <code>${escapeHtml(publicCode)}</code>\n\n${body}`);
+    return;
+  }
+  const separator = assignment.indexOf("=");
+  const key = (separator === -1 ? assignment : assignment.slice(0, separator)).trim().toLowerCase();
+  const value = separator === -1 ? "" : assignment.slice(separator + 1).trim();
+  if (!isValidSwitchKey(key)) {
+    await sendMessage(token(), chatId, "اسم المفتاح بحروف إنجليزي صغيرة وأرقام و _، من 3 لـ41 حرف، ويبدأ بحرف.");
+    return;
+  }
+  if (!value || value.toLowerCase() === "delete") {
+    const removed = await deleteInstanceSwitch(sql, target.instanceId, key);
+    await sendMessage(token(), chatId, removed
+      ? `اتشال المفتاح <code>${escapeHtml(key)}</code> من <code>${escapeHtml(publicCode)}</code>. النسخة رجعت للسلوك الأساسي.`
+      : `المفتاح <code>${escapeHtml(key)}</code> مش موجود على النسخة دي أصلاً.`);
+    return;
+  }
+  const stored = await setSwitchForPublicCode(sql, { publicCode, key, value, updatedBy: admin.id });
+  if (!stored) {
+    await sendMessage(token(), chatId, "القيمة غير مقبولة، أو النسخة وصلت للحد الأقصى من المفاتيح.");
+    return;
+  }
+  await sendMessage(token(), chatId, `اتضبط <code>${escapeHtml(stored.key)}</code> = <b>${escapeHtml(stored.value)}</b> على <code>${escapeHtml(publicCode)}</code> بس، وباقي النسخ زي ما هي.`);
 }

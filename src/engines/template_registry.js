@@ -18,6 +18,16 @@ function assertDefinition(input) {
   if (!Number.isSafeInteger(input.contractVersion) || input.contractVersion < 1) {
     throw new Error("invalid_contract_version");
   }
+  if (input.repo !== undefined) {
+    if (typeof input.repo !== "string" || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(input.repo)) {
+      throw new Error("invalid_template_repo");
+    }
+  }
+  if (input.branch !== undefined) {
+    if (typeof input.branch !== "string" || !/^[A-Za-z0-9._\/-]{1,100}$/.test(input.branch) || input.branch.includes("..")) {
+      throw new Error("invalid_template_branch");
+    }
+  }
   if (typeof input.requiresPrimaryAdmin !== "boolean") throw new Error("invalid_primary_admin_policy");
   if (typeof input.acceptLegacyResponse !== "boolean") throw new Error("invalid_legacy_response_policy");
   if (input.readiness?.kind === "http-json") {
@@ -54,6 +64,8 @@ const BUILTIN_TEMPLATES = [
     description: "تحميل الوسائط من المنصات المدعومة",
     provisionUrlEnv: "DOWNLOAD_PROVISION_URL",
     contractVersion: 1,
+    repo: "atemmokhtar2-blip/download",
+    branch: "main",
     readiness: { kind: "http-json", path: "/health", timeoutMs: 8000 },
     requiresPrimaryAdmin: true,
     acceptLegacyResponse: false,
@@ -64,6 +76,8 @@ const BUILTIN_TEMPLATES = [
     description: "إدارة وحماية مجموعات تيليجرام",
     provisionUrlEnv: "PRECRIME_PROVISION_URL",
     contractVersion: 1,
+    repo: "atemmokhtar2-blip/Pre-Crime",
+    branch: "main",
     readiness: { kind: "provision-only" },
     requiresPrimaryAdmin: false,
     acceptLegacyResponse: true,
@@ -74,6 +88,8 @@ const BUILTIN_TEMPLATES = [
     description: "نظام المراسلة المجهولة",
     provisionUrlEnv: "MARAYTI_PROVISION_URL",
     contractVersion: 1,
+    repo: "atemmokhtar2-blip/Marayti",
+    branch: "main",
     readiness: { kind: "provision-only" },
     requiresPrimaryAdmin: false,
     acceptLegacyResponse: true,

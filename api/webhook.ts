@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { ensureSchema, markUpdateDone, markUpdateFailed, recordUpdate, sql } from "../src/db.js";
 import { answerCallback, deleteMessage, sendMessage } from "../src/telegram.js";
 import { confirmDeleteBot, deleteBotFromFactory, retryProvision, showInstance, showMyBots, showTemplate, showTemplates, start, submitToken } from "../src/factory.js";
-import { cancelEditRequest, captureEditText, confirmEditRequest, ensureEditSchema, handleAdminEditAction, hasEditDraft, showEditPurchaseInfo, showManagedInstance, startEditRequest, grantPaidCredits } from "../src/edits.js";
+import { cancelEditRequest, captureEditText, confirmEditRequest, ensureEditSchema, handleAdminEditAction, hasEditDraft, showEditPurchaseInfo, showManagedInstance, startEditRequest, grantPaidCredits, setInstanceSwitchFromAdmin } from "../src/edits.js";
 import { processEditIntakeOutboxSafely } from "../src/edit-intake.js";
 import { processGitHubEditOutboxSafely } from "../src/github-edit-intake.js";
 
@@ -40,6 +40,10 @@ export default async function handler(req: IncomingMessage & { body?: TelegramUp
         const parts = update.message.text.trim().split(/\s+/);
         const amount = Number(parts[2]);
         await grantPaidCredits(user, chatId, String(parts[1] ?? "").toUpperCase(), amount);
+      }
+      else if (update.message.text && /^\/switch(\s|$)/.test(update.message.text)) {
+        const parts = update.message.text.trim().split(/\s+/);
+        await setInstanceSwitchFromAdmin(user, chatId, parts.slice(1));
       }
       else if (update.message.text === "/start") await start(user, chatId);
       else if (update.message.text === "/templates") await showTemplates(user, chatId);
