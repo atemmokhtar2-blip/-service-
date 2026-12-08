@@ -132,6 +132,18 @@ export async function resolveInstanceByPublicCode(db: Query, publicCode: string)
   return { instanceId: String(rows[0].id), templateKey: String(rows[0].template_key) };
 }
 
+// Resolves the provisioning request id the origin service already stores to the
+// instance that request created. Origin services receive the provisioning
+// request id, not the factory's instance id, so this is the identifier they can
+// present without a schema change on their side.
+export async function resolveInstanceByRequestId(db: Query, requestId: string): Promise<string | null> {
+  if (!UUID_PATTERN.test(requestId)) return null;
+  const rows = await db`
+    SELECT id FROM factory_instances WHERE request_id=${requestId}::uuid LIMIT 1
+  `;
+  return rows.length ? String(rows[0].id) : null;
+}
+
 export async function setSwitchForPublicCode(
   db: Query,
   input: { publicCode: string; key: string; value: string; updatedBy?: number | null },

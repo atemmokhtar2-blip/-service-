@@ -11,7 +11,7 @@
 // must read as "off".
 
 import { verifyServiceSignature } from "./security.js";
-import { instanceExists, listInstanceSwitches } from "./instance-switches.js";
+import { instanceExists, listInstanceSwitches, resolveInstanceByRequestId } from "./instance-switches.js";
 
 type Query = (strings: TemplateStringsArray, ...values: any[]) => Promise<any[]>;
 
@@ -41,8 +41,24 @@ export async function handleInstanceSwitchesRequest(req: SwitchRequest, db: Quer
   if (!verifyServiceSignature(timestamp, signature, "GET", path, "")) {
     return { statusCode: 401, body: JSON.stringify({ error: "unauthorized" }) };
   }
-  const instanceId = (parsed.searchParams.get("instance_id") ?? "").trim();
-  if (!UUID_PATTERN.test(instanceId)) return { statusCode: 400, body: JSON.stringify({ error: "invalid_instance_id" }) };
+  // An origin service knows two identifiers: the factory instance id if it was
+  // provisioned with it, and the provisioning request id it received. Both are
+  // resolved here to exactly one instance; the instance id wins when both are
+  // sent, and a request id can never reach another instance's switches.
+  const instanceIdParam = (parsed.searchParams.get("instance_id") ?? "").trim();
+  const requestIdParam = (parsed.searchParams.get("request_id") ?? "").trim();
+  let instanceId = "";
+  if (instanceIdParam) {
+    if (!UUID_PATTERN.test(instanceIdParam)) return { statusCode: 400, body: JSON.stringify({ error: "invalid_instance_id" }) };
+    instanceId = instanceIdParam;
+  } else if (requestIdParam) {
+    if (!UUID_PATTERN.test(requestIdParam)) return { statusCode: 400, body: JSON.stringify({ error: "invalid_request_id" }) };
+    const resolved = await resolveInstanceByRequestId(db, requestIdParam);
+    if (!resolved) return { statusCode: 404, body: JSON.stringify({ error: "instance_not_found" }) };
+    instanceId = resolved;
+  } else {
+    return { statusCode: 400, body: JSON.stringify({ error: "invalid_instance_id" }) };
+  }
   if (!(await instanceExists(db, instanceId))) return { statusCode: 404, body: JSON.stringify({ error: "instance_not_found" }) };
   const switches = await listInstanceSwitches(db, instanceId);
   return { statusCode: 200, body: JSON.stringify({ instance_id: instanceId, switches }) };

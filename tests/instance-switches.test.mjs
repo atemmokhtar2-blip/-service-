@@ -48,11 +48,13 @@ async function fixture() {
   const codeA = `XV-A${String(sequence).padStart(7, '0')}`;
   const codeB = `XV-B${String(sequence).padStart(7, '0')}`;
   await pg.query('INSERT INTO factory_users(telegram_user_id) VALUES ($1), ($2)', [ownerA, ownerB]);
+  const requestA = randomUUID();
+  const requestB = randomUUID();
   await pg.query(`INSERT INTO factory_instances(id, owner_telegram_id, template_key, status, request_id, public_code, bot_username)
-    VALUES ($1, $2, 'download', 'active', $3, $4, 'first_bot')`, [first, ownerA, randomUUID(), codeA]);
+    VALUES ($1, $2, 'download', 'active', $3, $4, 'first_bot')`, [first, ownerA, requestA, codeA]);
   await pg.query(`INSERT INTO factory_instances(id, owner_telegram_id, template_key, status, request_id, public_code, bot_username)
-    VALUES ($1, $2, 'download', 'active', $3, $4, 'second_bot')`, [second, ownerB, randomUUID(), codeB]);
-  return { pg, db, first, second, ownerA, codeA, codeB };
+    VALUES ($1, $2, 'download', 'active', $3, $4, 'second_bot')`, [second, ownerB, requestB, codeB]);
+  return { pg, db, first, second, ownerA, codeA, codeB, requestA, requestB };
 }
 
 test('an instance with no switches reads as off, so its behavior is unchanged', async () => {
@@ -149,6 +151,33 @@ test('the signed read endpoint refuses anything but a signed request for a real 
 
   const wrongMethod = await handleInstanceSwitchesRequest({ method: 'POST', url, headers }, db);
   assert.equal(wrongMethod.statusCode, 405);
+});
+
+test('the signed read endpoint resolves a provisioning request id to exactly one instance', async () => {
+  process.env.FACTORY_SERVICE_SECRET = 'test-service-secret-that-is-long-enough-1234';
+  const { db, first, second, requestA } = await fixture();
+  await setInstanceSwitch(db, { instanceId: first, key: 'second_button', value: 'on' });
+  const signed = signServiceRequest('GET', '/api/instance-switches', '');
+  const headers = { 'x-factory-timestamp': signed.timestamp, 'x-factory-signature': signed.signature };
+
+  const ok = await handleInstanceSwitchesRequest({ method: 'GET', url: `/api/instance-switches?request_id=${requestA}`, headers }, db);
+  assert.equal(ok.statusCode, 200);
+  assert.deepEqual(JSON.parse(ok.body), { instance_id: first, switches: { second_button: 'on' } });
+
+  const unknown = await handleInstanceSwitchesRequest({ method: 'GET', url: `/api/instance-switches?request_id=${randomUUID()}`, headers }, db);
+  assert.equal(unknown.statusCode, 404);
+
+  const malformed = await handleInstanceSwitchesRequest({ method: 'GET', url: '/api/instance-switches?request_id=not-a-uuid', headers }, db);
+  assert.equal(malformed.statusCode, 400);
+
+  const neither = await handleInstanceSwitchesRequest({ method: 'GET', url: '/api/instance-switches', headers }, db);
+  assert.equal(neither.statusCode, 400);
+
+  // The instance id wins when both are sent, so a request id can never pull
+  // another instance's switches.
+  const both = await handleInstanceSwitchesRequest({ method: 'GET', url: `/api/instance-switches?instance_id=${second}&request_id=${requestA}`, headers }, db);
+  assert.equal(both.statusCode, 200);
+  assert.deepEqual(JSON.parse(both.body), { instance_id: second, switches: {} });
 });
 
 test('the template version is read from the repository head and snapshotted onto the request', async () => {
