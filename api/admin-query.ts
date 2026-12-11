@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { sql } from "../src/db.js";
 import { matchesDrainToken } from "../src/drain-auth.js";
-import { isAdminOwner } from "../src/admin-report.js";
+import { buildInstanceReport, collectTemplateHealth, isAdminOwner, type AdminInstanceRow } from "../src/admin-report.js";
 
 // Fixed read-only views, never arbitrary SQL. Every view answers one question an
 // agent actually has to answer, and every one of them returns no token, no
@@ -49,13 +49,20 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   try {
     let rows: any[] = [];
     if (view === "instances") {
-      rows = await sql`
-        SELECT i.public_code, i.owner_telegram_id, i.template_key, i.bot_username, i.status, i.created_at, i.updated_at
+      const instances = (await sql`
+        SELECT i.owner_telegram_id, i.public_code, i.template_key, i.bot_username, i.status, i.created_at, i.updated_at,
+          (SELECT max(m.created_at) FROM factory_request_messages m
+            JOIN factory_edit_requests r ON r.id = m.request_id
+            WHERE r.owner_telegram_id = i.owner_telegram_id) AS last_message_at,
+          (SELECT max(r.updated_at) FROM factory_edit_requests r
+            WHERE r.owner_telegram_id = i.owner_telegram_id) AS last_request_at
         FROM factory_instances i
         WHERE (${ownerFilter}::bigint IS NULL OR i.owner_telegram_id = ${ownerFilter}::bigint)
           AND (${publicCode || null}::text IS NULL OR i.public_code = ${publicCode || null}::text)
         ORDER BY i.created_at DESC LIMIT ${limit}
-      `;
+      `) as AdminInstanceRow[];
+      const health = await collectTemplateHealth(instances.map((row) => String(row.template_key)));
+      rows = buildInstanceReport(instances, health);
     } else if (view === "requests") {
       rows = await sql`
         SELECT r.id, r.public_code, r.owner_telegram_id, r.status, r.payment_source, r.created_at, r.updated_at,

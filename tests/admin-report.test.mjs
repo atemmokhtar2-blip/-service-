@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compiled } from './compiled-source.mjs';
 
-const { buildInstanceReport, isAdminOwner, templateOrigin } = await import(compiled('admin-report.js'));
+const { buildInstanceReport, collectTemplateHealth, isAdminOwner, templateOrigin } = await import(compiled('admin-report.js'));
 
 const row = {
   owner_telegram_id: 112233,
@@ -70,4 +70,17 @@ test('a template URL is read from the env var the registry names, origin only', 
   assert.equal(templateOrigin('marayti', env), 'https://marayti-bot.vercel.app');
   assert.equal(templateOrigin('marayti', {}), null);
   assert.equal(templateOrigin('marayti', { MARAYTI_PROVISION_URL: 'not a url' }), null);
+});
+
+test('health is checked once per template and shared by every copy of it', async () => {
+  const calls = [];
+  const fetcher = async (url) => { calls.push(String(url)); return new Response('{}', { status: 200 }); };
+  const health = await collectTemplateHealth(['marayti', 'marayti', 'download'], fetcher, {
+    MARAYTI_PROVISION_URL: 'https://marayti.vercel.app/api/provision',
+    DOWNLOAD_PROVISION_URL: 'https://download.up.railway.app/api/provision',
+  });
+  assert.equal(calls.length, 2, 'two templates, two checks, not three');
+  assert.equal(health.marayti.ok, true);
+  assert.equal(health.marayti.url, 'https://marayti.vercel.app');
+  assert.equal(health.download.ok, true);
 });

@@ -4,6 +4,8 @@
 
 import { getTemplateDefinition } from "./engines/template_registry.js";
 
+type Fetcher = typeof fetch;
+
 export type AdminInstanceRow = {
   owner_telegram_id: number | string;
   public_code: string | null;
@@ -102,4 +104,32 @@ export function isAdminOwner(ownerId: number | string, env: Record<string, strin
     .split(",")
     .map((value) => value.trim())
     .some((value) => value === wanted);
+}
+
+// One health check per template, because every instance of a template runs the
+// same deployment. Shared by both admin reads so they can never disagree about
+// whether a copy's app answers.
+export async function collectTemplateHealth(
+  templateKeys: string[],
+  fetcher: Fetcher = fetch,
+  env: Record<string, string | undefined> = process.env,
+): Promise<Record<string, InstanceHealth>> {
+  const health: Record<string, InstanceHealth> = {};
+  const unique = [...new Set(templateKeys.map((key) => String(key)))];
+  await Promise.all(unique.map(async (templateKey) => {
+    const origin = templateOrigin(templateKey, env);
+    if (!origin) { health[templateKey] = { url: null, status: null, ms: null, ok: false, error: "url_unknown" }; return; }
+    const definition = getTemplateDefinition(templateKey) as { readiness?: { kind?: string; path?: string; timeoutMs?: number } } | null;
+    const readiness = definition?.readiness;
+    const target = readiness?.kind === "http-json" && readiness.path ? `${origin}${readiness.path}` : `${origin}/`;
+    const started = Date.now();
+    try {
+      const response = await fetcher(target, { method: "GET", signal: AbortSignal.timeout(Math.min(readiness?.timeoutMs ?? 5000, 8000)) });
+      health[templateKey] = { url: origin, status: response.status, ms: Date.now() - started, ok: response.status < 500 };
+    } catch (error) {
+      const cause = (error as { cause?: { code?: string } })?.cause;
+      health[templateKey] = { url: origin, status: null, ms: Date.now() - started, ok: false, error: cause?.code ?? (error instanceof Error ? error.name : "fetch_failed") };
+    }
+  }));
+  return health;
 }
