@@ -3,7 +3,8 @@ import { sql } from "../src/db.js";
 import { matchesDrainToken } from "../src/drain-auth.js";
 import { sanitizeRequestText } from "../src/intake-gate.js";
 import { sendMessage } from "../src/telegram.js";
-import { claimAdminSend, ensureAdminSendSchema, readAdminSend, recordAdminSend } from "../src/admin-send-store.js";
+import { claimAdminSend, claimReplyDelivery, ensureAdminSendSchema, finishReplyDelivery, readAdminSend, recordAdminSend } from "../src/admin-send-store.js";
+import { activeOwnerThread } from "../src/request-bridge.js";
 
 export const config = { api: { bodyParser: false } };
 const MAX_SEND_TEXT = 3000;
@@ -63,11 +64,33 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }));
       return;
     }
+    // The drain would deliver this same reply from the GitHub comment, keyed by
+    // the comment id. Claiming that row first is what makes one reply one
+    // message whichever path gets there first: whoever claims it sends, the
+    // other sees it already taken.
+    const commentId = /^gh:(\d{1,20})$/.exec(key) ? Number(key.slice(3)) : null;
+    let messageRowId: number | null = null;
+    if (commentId) {
+      const thread = await activeOwnerThread(sql, owner);
+      if (thread) {
+        const claim = await claimReplyDelivery(sql, { requestId: thread.requestId, sourceKey: key, text, commentId });
+        if (!claim.owned) {
+          console.info("factory_admin_send", { owner, key, delivered: claim.state === "sent", duplicate: true, state: claim.state });
+          res.statusCode = 200;
+          res.setHeader("content-type", "application/json");
+          res.setHeader("cache-control", "no-store");
+          res.end(JSON.stringify({ delivered: claim.state === "sent", duplicate: true, reason: `already_${claim.state}` }));
+          return;
+        }
+        messageRowId = claim.messageRowId;
+      }
+    }
     const started = Date.now();
     try {
       const sent = await sendMessage(token, owner, text);
       const ms = Date.now() - started;
       await recordAdminSend(sql, { key, delivered: true, messageId: Number(sent.message_id) || null, error: null, ms });
+      if (messageRowId) await finishReplyDelivery(sql, { messageRowId, delivered: true, error: null });
       console.info("factory_admin_send", { owner, key, delivered: true, ms, length: text.length, redacted: sanitized.tokensRedacted });
       res.statusCode = 200;
       res.setHeader("content-type", "application/json");
@@ -80,6 +103,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       const code = telegram ? `telegram_${telegram[1]}_failed_${telegram[2]}` : "send_failed";
       const detail = (telegram?.[3] ?? raw).replace(/[\u0000-\u001f]/g, " ").slice(0, 90);
       await recordAdminSend(sql, { key, delivered: false, messageId: null, error: code, ms });
+      if (messageRowId) await finishReplyDelivery(sql, { messageRowId, delivered: false, error: code });
       console.error("factory_admin_send", { owner, key, delivered: false, ms, code, detail });
       res.statusCode = 502;
       res.setHeader("content-type", "application/json");

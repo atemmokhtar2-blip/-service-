@@ -58,3 +58,52 @@ export async function readAdminSend(db: Query, key: string): Promise<AdminSendRo
   `;
   return rows.length ? rows[0] as AdminSendRow : null;
 }
+
+// The reply the agent is sending is the same reply the drain would deliver from
+// the GitHub comment, so both share one row in factory_request_messages, keyed
+// by the comment id. This claims that row for the direct path: created as
+// 'sending' if it does not exist, or taken over from 'pending' or 'failed'.
+// Anything already 'sent' or 'sending' belongs to another attempt and is never
+// sent again.
+export type ReplyClaim =
+  | { owned: true; messageRowId: number }
+  | { owned: false; state: "sent" | "sending" | "skipped" | "missing" };
+
+export async function claimReplyDelivery(
+  db: Query,
+  input: { requestId: string; sourceKey: string; text: string; commentId: number | null },
+): Promise<ReplyClaim> {
+  const inserted = await db`
+    INSERT INTO factory_request_messages(request_id, direction, source_key, issue_comment_id, body_text, delivery_status, attempts)
+    VALUES (${input.requestId}::uuid, 'agent', ${input.sourceKey}, ${input.commentId}, ${input.text}, 'sending', 1)
+    ON CONFLICT (source_key) DO NOTHING
+    RETURNING id
+  `;
+  if (inserted.length) return { owned: true, messageRowId: Number(inserted[0].id) };
+  const taken = await db`
+    UPDATE factory_request_messages
+    SET delivery_status='sending', attempts=attempts+1, updated_at=NOW()
+    WHERE source_key=${input.sourceKey} AND delivery_status IN ('pending','failed')
+    RETURNING id
+  `;
+  if (taken.length) return { owned: true, messageRowId: Number(taken[0].id) };
+  const current = await db`
+    SELECT delivery_status FROM factory_request_messages WHERE source_key=${input.sourceKey} LIMIT 1
+  `;
+  if (!current.length) return { owned: false, state: "missing" };
+  const state = String(current[0].delivery_status);
+  if (state === "sent") return { owned: false, state: "sent" };
+  if (state === "sending") return { owned: false, state: "sending" };
+  return { owned: false, state: "skipped" };
+}
+
+export async function finishReplyDelivery(
+  db: Query,
+  input: { messageRowId: number; delivered: boolean; error: string | null },
+): Promise<void> {
+  if (input.delivered) {
+    await db`UPDATE factory_request_messages SET delivery_status='sent', sent_at=NOW(), last_error=NULL, updated_at=NOW() WHERE id=${input.messageRowId}`;
+  } else {
+    await db`UPDATE factory_request_messages SET delivery_status='failed', last_error=${input.error}, updated_at=NOW() WHERE id=${input.messageRowId}`;
+  }
+}
