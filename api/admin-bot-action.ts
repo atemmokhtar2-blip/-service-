@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { sql } from "../src/db.js";
 import { matchesDrainToken } from "../src/drain-auth.js";
 import { decryptToken } from "../src/security.js";
-import { buildTelegramCall, isTelegramAdminAction, TELEGRAM_ADMIN_ACTIONS } from "../src/admin-actions.js";
+import { buildTelegramCall, isTelegramAdminAction, webhookChangeAllowed, TELEGRAM_ADMIN_ACTIONS } from "../src/admin-actions.js";
 
 export const config = { api: { bodyParser: false } };
 
@@ -60,6 +60,23 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       const reason = error instanceof Error ? error.message : "call_not_buildable";
       console.error("factory_admin_bot_action", { publicCode, action, ok: false, reason });
       res.statusCode = 409; res.end(JSON.stringify({ error: reason })); return;
+    }
+    // A copy's webhook is often its own app, not the factory. Check what is
+    // registered before touching it, and never move a working one.
+    if (action === "setWebhook") {
+      const current = await fetch(`https://api.telegram.org/bot${token}/getWebhookInfo`, { signal: AbortSignal.timeout(8_000) })
+        .then((r) => r.json() as Promise<{ result?: { url?: string } }>)
+        .then((body) => String(body?.result?.url ?? ""))
+        .catch(() => null);
+      const target = String((call.body as { url?: string } | undefined)?.url ?? "");
+      const decision = webhookChangeAllowed(current, target);
+      if (!decision.allowed) {
+        console.warn("factory_admin_bot_action", { publicCode, action, ok: false, reason: decision.reason });
+        res.statusCode = 409;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ error: decision.reason, current_url: current, requested_url: target }));
+        return;
+      }
     }
     const response = await fetch(call.url, {
       method: call.method,

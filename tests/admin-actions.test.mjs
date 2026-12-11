@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compiled } from './compiled-source.mjs';
 
-const { buildTelegramCall, factoryWebhookUrl, isTelegramAdminAction, TELEGRAM_ADMIN_ACTIONS } = await import(compiled('admin-actions.js'));
+const { buildTelegramCall, factoryWebhookUrl, isTelegramAdminAction, webhookChangeAllowed, TELEGRAM_ADMIN_ACTIONS } = await import(compiled('admin-actions.js'));
 
 test('only the four named actions are accepted', () => {
   for (const action of TELEGRAM_ADMIN_ACTIONS) assert.equal(isTelegramAdminAction(action), true);
@@ -41,4 +41,13 @@ test('a base URL is only usable when it is https', () => {
   assert.equal(factoryWebhookUrl('http://a.example'), null);
   assert.equal(factoryWebhookUrl(''), null);
   assert.equal(factoryWebhookUrl(undefined), null);
+});
+
+test('a working webhook is never moved, only repaired when missing', () => {
+  const target = 'https://bot-factory-gamma.vercel.app/api/webhook';
+  assert.deepEqual(webhookChangeAllowed('https://marayti-x.vercel.app/api/managed/9240995009/webhook', target),
+    { allowed: false, reason: 'webhook_points_elsewhere' });
+  assert.equal(webhookChangeAllowed(target, target).allowed, true);
+  assert.equal(webhookChangeAllowed('', target).allowed, true);
+  assert.equal(webhookChangeAllowed(null, target).allowed, true);
 });

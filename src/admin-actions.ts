@@ -17,6 +17,18 @@ export function factoryWebhookUrl(publicBaseUrl: string | undefined): string | n
   return `${base}/api/webhook`;
 }
 
+// A copy's real webhook is not always the factory's: a managed instance points
+// at its own app, which forwards to the factory. Re-pointing it at the factory
+// would take that copy's messages away from its own app, so setWebhook only
+// ever re-sets the URL that is already there, or registers one when the bot has
+// none. It can repair a missing webhook; it cannot silently move a working one.
+export function webhookChangeAllowed(currentUrl: string | null | undefined, targetUrl: string): { allowed: boolean; reason?: string } {
+  const current = String(currentUrl ?? "").trim();
+  if (!current) return { allowed: true };
+  if (current === targetUrl) return { allowed: true };
+  return { allowed: false, reason: "webhook_points_elsewhere" };
+}
+
 export type TelegramCall = { method: "GET" | "POST"; url: string; body?: Record<string, unknown> };
 
 export function buildTelegramCall(
