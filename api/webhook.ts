@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { ensureSchema, markUpdateDone, markUpdateFailed, recordUpdate, sql } from "../src/db.js";
 import { answerCallback, deleteMessage, sendMessage } from "../src/telegram.js";
 import { confirmDeleteBot, deleteBotFromFactory, retryProvision, showInstance, showMyBots, showTemplate, showTemplates, start, submitToken } from "../src/factory.js";
-import { cancelEditRequest, captureEditText, confirmEditRequest, ensureEditSchema, handleAdminEditAction, hasEditDraft, showEditPurchaseInfo, showManagedInstance, startEditRequest, grantPaidCredits, setInstanceSwitchFromAdmin } from "../src/edits.js";
+import { cancelEditRequest, captureEditText, confirmEditRequest, ensureEditSchema, handleAdminEditAction, handleIntakeAdminAction, hasEditDraft, showEditPurchaseInfo, showManagedInstance, startEditRequest, grantPaidCredits, setInstanceSwitchFromAdmin } from "../src/edits.js";
 import { processEditIntakeOutboxSafely } from "../src/edit-intake.js";
 import { processGitHubEditOutboxSafely } from "../src/github-edit-intake.js";
 
@@ -109,6 +109,10 @@ export default async function handler(req: IncomingMessage & { body?: TelegramUp
         else if (q.data?.startsWith("edit_admin:")) {
           const parts = q.data.split(":");
           if (parts.length === 3) await handleAdminEditAction(q.from, chatId, parts[1], parts[2]);
+        }
+        else if (q.data?.startsWith("intake_admin:")) {
+          const parts = q.data.split(":");
+          if (parts.length === 3) await handleIntakeAdminAction(q.from, chatId, parts[1], parts[2]);
         }
         else if (q.data?.startsWith("delete_bot:")) await confirmDeleteBot(q.from, chatId, q.data.slice(11), q.message?.message_id);
         else if (q.data?.startsWith("delete_confirm:")) await deleteBotFromFactory(q.from, chatId, q.data.slice(15), q.message?.message_id);

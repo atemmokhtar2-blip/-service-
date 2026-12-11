@@ -71,6 +71,15 @@ The activation timestamp prevents historical requests from being bulk-posted.
   Issue arrives. Every implementation is reviewed and requires the factory
   owner's explicit approval before merge/deploy.
 
+## The intent gate
+
+Each request is also read before anyone acts on it, and the customer gets one
+short reply in the bot: what we understood, plus at most two questions. The
+read and that reply travel with the request into the issue. See
+[INTAKE_GATE.md](INTAKE_GATE.md) for the shape, the switches
+(`INTAKE_GATE_ENABLED`, `INTAKE_REPLY_MODE`, per-instance `intake_reply`) and
+what the gate does not do.
+
 ## Verification checklist
 
 1. Confirm the repository is private.

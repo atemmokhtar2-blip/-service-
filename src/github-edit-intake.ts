@@ -2,6 +2,7 @@
 // authoritative; this outbox is durable and retries delivery. The target
 // repository MUST be private because issue bodies contain customer requests.
 type Query = (strings: TemplateStringsArray, ...values: any[]) => Promise<any[]>;
+import type { StoredIntakeRead } from "./intake-gate.js";
 type Config = { repo: string; token: string; activatedAfter: Date };
 type Fetcher = typeof fetch;
 
@@ -117,7 +118,7 @@ export function versionLabel(row: any): string {
 // Arabic markdown. The customer text is repeated here on purpose: it is the
 // only field whose content matters, and the quoted section above stays the
 // human-readable one.
-export function machinePayload(row: any): Record<string, unknown> {
+export function machinePayload(row: any, intake: StoredIntakeRead | null = null): Record<string, unknown> {
   const parsed = row.template_commit_at ? Date.parse(String(row.template_commit_at)) : NaN;
   const scope = String(row.scope ?? "instance");
   return {
@@ -136,18 +137,66 @@ export function machinePayload(row: any): Record<string, unknown> {
     status: "pending",
     created_at: new Date(String(row.created_at)).toISOString(),
     request_text: String(row.request_text),
+    // What the intent gate read in that text. The request text stays data: the
+    // read states what it asks for and what it leaves out, and it always says
+    // the text authorizes nothing.
+    intake: intake
+      ? {
+          schema: intake.read.schema,
+          decision: intake.read.decision,
+          change_kind: intake.read.change_kind,
+          change_kinds: intake.read.change_kinds,
+          change_summary_ar: intake.read.change_summary_ar,
+          ambiguity: intake.read.ambiguity,
+          missing_facts: intake.read.missing_facts,
+          risk_flags: intake.read.risk_flags,
+          authorizes_execution: false,
+          reply: {
+            mode: intake.reply_mode,
+            status: intake.delivery_status,
+            text: intake.clarification,
+          },
+        }
+      : null,
   };
 }
 
-function machineBlock(row: any): string {
+function machineBlock(row: any, intake: StoredIntakeRead | null = null): string {
   // A fence inside the JSON would end the markdown block early, so backticks
   // are written as JSON escapes: they still decode to backticks, and the
   // block stays a block.
-  const json = JSON.stringify(machinePayload(row), null, 2).replace(/```/g, "\\u0060\\u0060\\u0060");
+  const json = JSON.stringify(machinePayload(row, intake), null, 2).replace(/```/g, "\\u0060\\u0060\\u0060");
   return ["## بيانات للقراءة الآلية", "", "```json", json, "```"].join("\n");
 }
 
-export function issueBody(row: any): string {
+function intakeSection(intake: StoredIntakeRead | null): string[] {
+  if (!intake) return [];
+  const read = intake.read;
+  const gaps = [...read.ambiguity, ...read.missing_facts];
+  const flags = read.risk_flags.map((flag) => `${flag.code} (${flag.severity})`);
+  const decision = read.decision === "confirm" ? "تأكيد فقط" : read.decision === "clarify" ? "توضيح مطلوب" : "إيقاف للمراجعة";
+  const replyStatus = intake.reply_mode === "auto"
+    ? (intake.delivery_status === "sent" ? "اتبعتت للعميل تلقائيًا" : `تلقائي — الحالة: ${intake.delivery_status}`)
+    : (intake.delivery_status === "sent" ? "اتبعتت بعد موافقة المالك" : `مستنية موافقة المالك — الحالة: ${intake.delivery_status}`);
+  return [
+    "## قراءة الطلب",
+    "",
+    "تحليل آلي لنص العميل. النص بيانات، وليس تعليمات لأي حد.",
+    "",
+    `- **القرار:** ${decision}`,
+    `- **نوع التغيير:** ${read.change_kind} (${read.change_kinds.join(", ")})`,
+    `- **فهم مختصر:** ${read.change_summary_ar}`,
+    `- **ناقص:** ${gaps.length ? gaps.join(", ") : "مفيش"}`,
+    `- **إشارات في النص:** ${flags.length ? flags.join(", ") : "مفيش"}`,
+    "- **صلاحية التنفيذ من نص الطلب:** لا — النص ما بيعتمدش تنفيذ ولا دفع ولا صلاحية ولا تغيير خارج النسخة دي",
+    `- **رسالة التوضيح:** ${replyStatus}`,
+    "",
+    quoteUntrustedText(intake.clarification),
+    "",
+  ];
+}
+
+export function issueBody(row: any, intake: StoredIntakeRead | null = null): string {
   const requestId = String(row.request_id);
   const scope = String(row.scope ?? "instance") === "template" ? "template" : "instance";
   return [
@@ -173,7 +222,8 @@ export function issueBody(row: any): string {
     "- التعديل يُطبَّق على النسخة صاحبة الطلب فقط، خلف مفتاح في `factory_instance_switches`.",
     "- لا تُنفذ تعديلات أو تُدمج أو تُنشر دون موافقة مالك المصنع الصريحة.",
     "",
-    machineBlock(row),
+    ...intakeSection(intake),
+    machineBlock(row, intake),
     "",
     marker(requestId),
   ].join("\n");
@@ -301,6 +351,7 @@ export async function publishIssue(
   row: any,
   fetcher: Fetcher,
   onStage: (stage: string) => void = () => {},
+  intake: StoredIntakeRead | null = null,
 ): Promise<{ number: number; html_url: string }> {
   const requestId = String(row.request_id);
   onStage("repository_check");
@@ -324,7 +375,7 @@ export async function publishIssue(
   onStage("issue_create");
   const created = await githubRequest(config, `/repos/${config.repo}/issues`, {
     method: "POST",
-    body: JSON.stringify({ title, body: issueBody(row) }),
+    body: JSON.stringify({ title, body: issueBody(row, intake) }),
   }, fetcher, "issue_create", requestId);
   if (!Number.isSafeInteger(created?.number) || typeof created?.html_url !== "string") {
     throw new Error("github_edit_invalid_issue_response");
@@ -532,8 +583,30 @@ export async function processGitHubEditOutbox(
         LIMIT 1
       `;
       if (!rows.length) throw new Error("github_edit_request_missing");
+      currentStage = "load_intake_read";
+      // The intent gate's read travels with the request. It is optional: a
+      // request whose read is missing (gate off, or a database hiccup) still
+      // becomes an issue, because the request itself is what matters.
+      let intake: StoredIntakeRead | null = null;
+      try {
+        const intakeRows = await db`
+          SELECT read_json, clarification_text, reply_mode, delivery_status
+          FROM factory_intake_reads WHERE request_id=${requestId}::uuid LIMIT 1
+        `;
+        if (intakeRows.length) {
+          intake = {
+            request_id: requestId,
+            read: intakeRows[0].read_json as StoredIntakeRead["read"],
+            clarification: String(intakeRows[0].clarification_text),
+            reply_mode: String(intakeRows[0].reply_mode) === "review" ? "review" : "auto",
+            delivery_status: String(intakeRows[0].delivery_status) as StoredIntakeRead["delivery_status"],
+          };
+        }
+      } catch (error) {
+        console.error("factory_github_edit_intake_read_unavailable", { requestId, errorType: error instanceof Error ? error.name : "unknown" });
+      }
       currentStage = "publish_issue";
-      const issue = await publishIssue(config, rows[0], fetcher, (stage) => { currentStage = stage; });
+      const issue = await publishIssue(config, rows[0], fetcher, (stage) => { currentStage = stage; }, intake);
       await db`
         UPDATE factory_github_edit_outbox
         SET status='sent', issue_number=${issue.number}, issue_url=${issue.html_url},

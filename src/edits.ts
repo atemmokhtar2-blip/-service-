@@ -3,6 +3,7 @@ import { sql } from "./db.js";
 import { consumeEditCredit, getEditCreditStatus, transitionEditRequest } from "./edit-credit-store.js";
 import { enqueueEditIntakeSafely } from "./edit-intake.js";
 import { markIssueSync } from "./github-edit-intake.js";
+import { DECISION_LABELS, ensureIntakeGateSchema, loadIntakeRead, markIntakeDelivery, runIntakeGateSafely, type IntakeGateResult } from "./intake-gate.js";
 import { escapeHtml } from "./html.js";
 import { buildManagedInstanceText } from "./instance-screen.js";
 import {
@@ -82,6 +83,7 @@ export async function ensureEditSchema(): Promise<void> {
   await sql`ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS template_commit TEXT`;
   await sql`ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS template_commit_at TIMESTAMPTZ`;
   await ensureInstanceSwitchSchema(sql);
+  await ensureIntakeGateSchema(sql);
 }
 
 async function ensurePublicCode(instanceId: string, ownerId: number): Promise<string> {
@@ -239,15 +241,43 @@ export async function confirmEditRequest(user: TelegramUser, chatId: number, mes
     adminIdsConfigured: adminIdsRaw.length > 0, adminCount: admins.length,
   });
   await sendMessage(token(), chatId, `تم إرسال طلب التعديل بنجاح.\nرمز نسختك: <code>${code}</code>\nرقم الطلب: <code>${requestId.slice(0,8).toUpperCase()}</code>\nسيتم إشعارك عند بدء التنفيذ أو اكتماله.`);
+  // Read the request before anyone acts on it. The customer's words are data:
+  // this produces the structured read and the one reply the customer gets back,
+  // and it can never widen the scope, the credit source or a switch. Failures
+  // are contained inside runIntakeGateSafely, so the request always proceeds.
+  const intake = await runIntakeGateSafely(
+    { db: sql, send: (chat, text) => sendMessage(token(), chat, text) },
+    {
+      requestId,
+      instanceId: String(draft.instance_id),
+      chatId,
+      row: {
+        request_text: String(draft.request_text),
+        public_code: code,
+        template_key: String(draft.template_key),
+        scope: String(draft.scope ?? "instance"),
+        template_repo: templateVersion?.repo ?? null,
+        template_commit: templateVersion?.commit ?? null,
+        template_commit_at: templateVersion?.committedAt ?? null,
+        bot_username: draft.bot_username ? String(draft.bot_username) : null,
+      },
+    },
+  );
   if (messageId) await showManagedInstance(user, chatId, String(draft.template_key), messageId);
   if (!admins.length) {
     console.error("factory_edit_admins_not_configured", { requestId, envPresent: adminIdsRaw.length > 0, parsedAdminCount: 0 });
   } else {
     const owner = [user.first_name, user.username ? `@${user.username}` : null].filter(Boolean).join(' · ') || String(user.id);
-    const message = `<b>طلب تعديل جديد</b>\n\nالنسخة: <code>${code}</code>\nالقالب: <b>${escapeHtml(String(draft.template_key))}</b>\nالبوت: ${escapeHtml(String(draft.bot_username ? "@" + draft.bot_username : "غير محدد"))}\nالمالك: ${escapeHtml(owner)}\nTelegram ID: <code>${user.id}</code>\nمصدر الرصيد: <b>${paymentSource === "free" ? "مجاني" : "مدفوع"}</b>\nرقم الطلب: <code>${requestId}</code>\n\n<b>المطلوب:</b>\n${escapeHtml(String(draft.request_text))}`;
+    const message = `<b>طلب تعديل جديد</b>\n\nالنسخة: <code>${code}</code>\nالقالب: <b>${escapeHtml(String(draft.template_key))}</b>\nالبوت: ${escapeHtml(String(draft.bot_username ? "@" + draft.bot_username : "غير محدد"))}\nالمالك: ${escapeHtml(owner)}\nTelegram ID: <code>${user.id}</code>\nمصدر الرصيد: <b>${paymentSource === "free" ? "مجاني" : "مدفوع"}</b>\nرقم الطلب: <code>${requestId}</code>\n\n<b>المطلوب:</b>\n${escapeHtml(String(draft.request_text))}${intakeAdminBlock(intake)}`;
     const keyboard: InlineButton[][] = [
       [{ text: "بدء التنفيذ", callback_data: `edit_admin:in_progress:${requestId}`, style: "primary" }],
       [{ text: "اكتمل التعديل", callback_data: `edit_admin:completed:${requestId}`, style: "success" }, { text: "رفض الطلب", callback_data: `edit_admin:rejected:${requestId}`, style: "danger" }],
+      ...(intake.deliveryStatus === "held"
+        ? [[
+            { text: "إرسال رسالة التوضيح للعميل", callback_data: `intake_admin:send:${requestId}`, style: "primary" },
+            { text: "تجاهلها", callback_data: `intake_admin:skip:${requestId}`, style: "danger" },
+          ] as InlineButton[]]
+        : []),
     ];
     let adminDelivered = 0;
     for (const adminId of admins) {
@@ -369,4 +399,61 @@ export async function setInstanceSwitchFromAdmin(admin: TelegramUser, chatId: nu
     return;
   }
   await sendMessage(token(), chatId, `اتضبط <code>${escapeHtml(stored.key)}</code> = <b>${escapeHtml(stored.value)}</b> على <code>${escapeHtml(publicCode)}</code> بس، وباقي النسخ زي ما هي.`);
+}
+
+// The clarification message is part of what the admin sees with the request,
+// so the gate's read and the exact words that went (or would go) to the
+// customer never live only inside the pipeline.
+function intakeAdminBlock(intake: IntakeGateResult): string {
+  if (!intake.ran || !intake.decision) return "";
+  const lines = ["", "<b>قراءة الطلب:</b> " + escapeHtml(DECISION_LABELS[intake.decision])];
+  if (intake.riskCodes.length) lines.push("<b>إشارات في النص:</b> " + escapeHtml(intake.riskCodes.join(", ")));
+  const gaps = [...intake.ambiguity, ...intake.missingFacts];
+  if (gaps.length) lines.push("<b>ناقص:</b> " + escapeHtml(gaps.join(", ")));
+  const status = intake.delivered
+    ? "اتبعتت للعميل"
+    : intake.deliveryStatus === "held"
+      ? "مستنية موافقتك"
+      : intake.deliveryStatus === "failed"
+        ? "فشل الإرسال"
+        : "لسه ما اتبعتتش";
+  lines.push(`<b>رسالة التوضيح:</b> ${status}`, escapeHtml(intake.clarification));
+  return "\n" + lines.join("\n");
+}
+
+// Owner decision on a held clarification message. Only an id in
+// FACTORY_ADMIN_IDS can release one, and a message that already went out is
+// never sent twice.
+export async function handleIntakeAdminAction(admin: TelegramUser, chatId: number, action: string, requestId: string): Promise<void> {
+  const allowed = (process.env.FACTORY_ADMIN_IDS ?? "").split(",").some((value) => value.trim() === String(admin.id));
+  if (!allowed) return;
+  if (action !== "send" && action !== "skip") return;
+  const stored = await loadIntakeRead(sql, requestId);
+  if (!stored) {
+    await sendMessage(token(), chatId, "مفيش قراءة محفوظة للطلب ده.");
+    return;
+  }
+  if (stored.delivery_status === "sent") {
+    await sendMessage(token(), chatId, "رسالة التوضيح دي اتبعتت للعميل بالفعل.");
+    return;
+  }
+  if (action === "skip") {
+    await markIntakeDelivery(sql, requestId, "skipped", admin.id);
+    await sendMessage(token(), chatId, "تم تجاهل رسالة التوضيح، ومفيش حاجة اتبعتت للعميل.");
+    return;
+  }
+  const rows = await sql`SELECT owner_telegram_id FROM factory_edit_requests WHERE id=${requestId}::uuid LIMIT 1`;
+  if (!rows.length) {
+    await sendMessage(token(), chatId, "الطلب مش موجود.");
+    return;
+  }
+  try {
+    await sendMessage(token(), Number(rows[0].owner_telegram_id), stored.clarification);
+    await markIntakeDelivery(sql, requestId, "sent", admin.id);
+    await sendMessage(token(), chatId, "اتبعتت رسالة التوضيح للعميل.");
+  } catch (error) {
+    console.error("factory_intake_admin_send_failed", { requestId, errorType: error instanceof Error ? error.name : "unknown" });
+    await markIntakeDelivery(sql, requestId, "failed", admin.id);
+    await sendMessage(token(), chatId, "تعذر إرسال رسالة التوضيح للعميل.");
+  }
 }

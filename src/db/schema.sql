@@ -151,3 +151,20 @@ CREATE TABLE IF NOT EXISTS factory_edit_credit_ledger (
   actor_telegram_id BIGINT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- What the intent gate read in each request, and the one message the customer
+-- got back. The read is derived from the request text; the text itself stays
+-- in factory_edit_requests and is never copied here. delivery_status is how
+-- the message travelled: sent, held for the owner's review, skipped, or failed.
+CREATE TABLE IF NOT EXISTS factory_intake_reads (
+  request_id UUID PRIMARY KEY REFERENCES factory_edit_requests(id) ON DELETE CASCADE,
+  schema_version TEXT NOT NULL,
+  read_json JSONB NOT NULL,
+  clarification_text TEXT NOT NULL,
+  reply_mode TEXT NOT NULL CHECK (reply_mode IN ('auto','review')),
+  delivery_status TEXT NOT NULL CHECK (delivery_status IN ('pending','sent','held','skipped','failed')),
+  delivered_at TIMESTAMPTZ,
+  approved_by BIGINT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
