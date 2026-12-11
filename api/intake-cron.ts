@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { sql } from "../src/db.js";
 import { intakeConfigFromEnv, ensureEditIntakeSchema, processEditIntakeOutbox } from "../src/edit-intake.js";
 import { processGitHubEditOutboxSafely } from "../src/github-edit-intake.js";
+import { processRequestBridgeSafely } from "../src/request-bridge.js";
 
 // Scheduled reconciliation for the edit-request intake outbox. This bounds
 // the delay of pending sends when the factory sees no Telegram traffic: the
@@ -22,6 +23,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       email = await processEditIntakeOutbox(sql, config, undefined, 10_000);
     }
     await processGitHubEditOutboxSafely(sql, 15_000, 2);
+    await processRequestBridgeSafely(sql);
     res.statusCode = 200;
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({ email, github: "processed" }));

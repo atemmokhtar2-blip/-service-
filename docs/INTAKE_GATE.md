@@ -136,3 +136,52 @@ internal token), the fallback when a reply would leak, and the database paths �
 auto sends once, a retry never sends twice, review holds, a failed send is
 recorded, a broken database leaves the request untouched, and the gate is inert
 when switched off.
+
+# Reply bridge
+
+The understanding is the agent's; the gate only sanitises and carries. The
+bridge takes the agent's reply from the issue to the customer, and the
+customer's answer back to the same issue.
+
+```
+agent writes a comment on the open issue
+  <!-- xelvor-agent-reply:<request_id> -->
+  <the reply, in the bot's voice>
+        │  factory poll (webhook post-pass + daily cron, open requests only)
+        ▼
+  factory_request_messages  (source_key = gh:<comment id>, unique)
+        │  sent once through THAT instance's stored bot token
+        ▼
+  the customer's own bot → their chat (owner_chat_id stored with the request)
+
+customer answers in their own bot
+        │  bot forwards, signed: POST /api/request-reply
+        │  { instance_id, text, message_id }
+        ▼
+  comment on the same issue (source_key = tg:<message id>, unique)
+        │
+        ▼
+  the agent reads it and replies again
+```
+
+Rules that hold:
+
+- A reply is delivered **only** when the marker is the first line of the
+  comment and names that issue's own request. Any other comment, however it is
+  worded, is a note on the issue and is never sent to a customer.
+- Exactly once per source key in both directions: a repeated poll, a retried
+  webhook or a lost response all land on the same row.
+- The send uses that request's instance token and that request's stored chat
+  id, so a reply for one request cannot be addressed to another customer.
+- Customer text is quoted into the issue as data (`>` per line, `@` and fences
+  neutralised), never as markdown that could ping someone.
+- A bot token is decrypted only at send time and never leaves the request path.
+
+Bounds: up to 5 open issues polled per pass, one comment page each, `since`
+cursor stored per request (`factory_edit_requests.reply_cursor_at`). A 60-second
+tick plus the webhook post-pass puts the first delivery about two minutes after
+the comment is written, well inside the API budget.
+
+Not built yet: the return path needs one small route in each template
+(`POST` the owner's message to `/api/request-reply` while a request is open,
+behind a per-instance `request_replies` switch). Marayti is the pilot.

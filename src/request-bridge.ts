@@ -1,0 +1,277 @@
+// The reply bridge: the agent's words reach the customer, and the customer's
+// answer comes back to the same request.
+//
+// The understanding is the agent's. This module carries it: it recognises a
+// reply the agent wrote on the issue, delivers it once through the customer's
+// own managed bot, and takes the customer's answer back to the same issue. It
+// never writes a reply of its own, and it never treats unmarked text as an
+// agent instruction.
+//
+// Exactly-once in both directions, by source key:
+//   agent -> customer: one row per GitHub comment  (`gh:<comment id>`)
+//   customer -> agent: one row per Telegram message (`tg:<message id>`)
+// A retried webhook, a repeated poll or a lost response all land on the same
+// row, so nothing is delivered twice.
+
+import { decryptToken } from "./security.js";
+import { escapeHtml } from "./html.js";
+import { sanitizeRequestText } from "./intake-gate.js";
+import { sendMessage } from "./telegram.js";
+
+type Query = (strings: TemplateStringsArray, ...values: any[]) => Promise<any[]>;
+type Fetcher = typeof fetch;
+
+export const AGENT_REPLY_MARKER = "xelvor-agent-reply";
+export const USER_MESSAGE_MARKER = "xelvor-user-message";
+export const MAX_REPLY_TEXT = 2000;
+export const MAX_POLLED_REQUESTS = 5;
+export const MAX_ATTEMPTS = 5;
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const AGENT_REPLY_LINE = /^<!--\s*xelvor-agent-reply:([0-9a-fA-F-]{36})\s*-->[ \t]*\r?\n?/;
+
+export function agentReplyMarker(requestId: string): string {
+  return `<!-- ${AGENT_REPLY_MARKER}:${requestId} -->`;
+}
+
+export function userMessageMarker(requestId: string, sourceKey: string): string {
+  const digest = sourceKey.replace(/[^A-Za-z0-9:._-]/g, "").slice(0, 80);
+  return `<!-- ${USER_MESSAGE_MARKER}:${requestId}:${digest} -->`;
+}
+
+// A reply counts only when the marker is the first thing in the comment and
+// names a real request id. Anything else on the issue is a note, never a
+// message to a customer.
+export function parseAgentReply(body: unknown): { requestId: string; text: string } | null {
+  if (typeof body !== "string") return null;
+  const match = body.replace(/^\s+/, "").match(AGENT_REPLY_LINE);
+  if (!match) return null;
+  const requestId = match[1].toLowerCase();
+  if (!UUID_PATTERN.test(requestId)) return null;
+  const text = sanitizeRequestText(body.replace(/^\s+/, "").slice(match[0].length)).text;
+  if (!text) return null;
+  return { requestId, text: text.slice(0, MAX_REPLY_TEXT) };
+}
+
+export function parseUserMessage(body: unknown): { requestId: string; sourceKey: string } | null {
+  if (typeof body !== "string") return null;
+  const match = body.match(new RegExp(`<!--\\s*${USER_MESSAGE_MARKER}:([0-9a-fA-F-]{36}):([A-Za-z0-9:._-]{1,80})\\s*-->`));
+  if (!match) return null;
+  const requestId = match[1].toLowerCase();
+  if (!UUID_PATTERN.test(requestId)) return null;
+  return { requestId, sourceKey: match[2] };
+}
+
+// Customer text is quoted into the issue exactly as it arrived, and never as
+// markdown that could ping someone or swallow the rest of the comment.
+export function quoteCustomerText(value: string): string {
+  return value
+    .replace(/```/g, "``\u200b`")
+    .split("\n")
+    .map((line) => `> ${line.replace(/@/g, "@\u200b")}`)
+    .join("\n");
+}
+
+export async function ensureRequestBridgeSchema(db: Query): Promise<void> {
+  await db`ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS owner_chat_id BIGINT`;
+  await db`ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS reply_cursor_at TIMESTAMPTZ`;
+  await db`
+    CREATE TABLE IF NOT EXISTS factory_request_messages (
+      id BIGSERIAL PRIMARY KEY,
+      request_id UUID NOT NULL REFERENCES factory_edit_requests(id) ON DELETE CASCADE,
+      direction TEXT NOT NULL CHECK (direction IN ('agent','user')),
+      source_key TEXT NOT NULL UNIQUE,
+      issue_comment_id BIGINT,
+      body_text TEXT NOT NULL,
+      delivery_status TEXT NOT NULL CHECK (delivery_status IN ('pending','sent','failed','skipped')),
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      sent_at TIMESTAMPTZ
+    )
+  `;
+  await db`CREATE INDEX IF NOT EXISTS factory_request_messages_request_idx ON factory_request_messages(request_id, created_at)`;
+  await db`CREATE INDEX IF NOT EXISTS factory_request_messages_status_idx ON factory_request_messages(direction, delivery_status)`;
+}
+
+type BridgeConfig = { repo: string; token: string };
+
+async function githubCall(config: BridgeConfig, path: string, init: RequestInit = {}, fetcher: Fetcher = fetch): Promise<any> {
+  const response = await fetcher(`https://api.github.com${path}`, {
+    ...init,
+    headers: {
+      accept: "application/vnd.github+json",
+      authorization: `Bearer ${config.token}`,
+      "x-github-api-version": "2022-11-28",
+      ...(init.body ? { "content-type": "application/json" } : {}),
+    },
+    signal: AbortSignal.timeout(4_000),
+  });
+  if (!response.ok) throw new Error(`request_bridge_http_${response.status}`);
+  const raw = await response.text();
+  return raw ? JSON.parse(raw) : null;
+}
+
+// One row per agent comment, whatever happens next. The unique source key is
+// what makes a repeated poll harmless.
+export async function recordAgentReply(
+  db: Query,
+  input: { requestId: string; commentId: number; text: string },
+): Promise<boolean> {
+  if (!UUID_PATTERN.test(input.requestId) || !Number.isSafeInteger(input.commentId) || input.commentId <= 0) return false;
+  const rows = await db`
+    INSERT INTO factory_request_messages(request_id, direction, source_key, issue_comment_id, body_text, delivery_status)
+    VALUES (${input.requestId}::uuid, 'agent', ${`gh:${input.commentId}`}, ${input.commentId}, ${input.text}, 'pending')
+    ON CONFLICT (source_key) DO NOTHING
+    RETURNING id
+  `;
+  return rows.length > 0;
+}
+
+async function deliverPending(db: Query, limit = 10): Promise<{ delivered: number; failed: number }> {
+  const pending = await db`
+    SELECT m.id, m.body_text, m.attempts, r.owner_chat_id, r.owner_telegram_id, i.encrypted_token
+    FROM factory_request_messages m
+    JOIN factory_edit_requests r ON r.id=m.request_id
+    JOIN factory_instances i ON i.id=r.instance_id
+    WHERE m.direction='agent' AND m.delivery_status='pending' AND m.attempts < ${MAX_ATTEMPTS}
+    ORDER BY m.created_at ASC
+    LIMIT ${limit}
+  `;
+  let delivered = 0;
+  let failed = 0;
+  for (const row of pending) {
+    const chatId = Number(row.owner_chat_id ?? row.owner_telegram_id);
+    const messageId = Number(row.id);
+    const attempts = Number(row.attempts) + 1;
+    if (!Number.isSafeInteger(chatId) || chatId <= 0 || !row.encrypted_token) {
+      await db`UPDATE factory_request_messages SET delivery_status='failed', attempts=${attempts}, last_error='no_chat_or_token', updated_at=NOW() WHERE id=${messageId}`;
+      failed++;
+      continue;
+    }
+    try {
+      // The customer's own bot, and only theirs: the token is that instance's.
+      const botToken = decryptToken(String(row.encrypted_token));
+      await sendMessage(botToken, chatId, escapeHtml(String(row.body_text)));
+      await db`UPDATE factory_request_messages SET delivery_status='sent', attempts=${attempts}, sent_at=NOW(), last_error=NULL, updated_at=NOW() WHERE id=${messageId}`;
+      delivered++;
+    } catch (error) {
+      const code = error instanceof Error && /^telegram_[a-zA-Z]+_failed_\d+/.test(error.message) ? error.message.slice(0, 60) : "send_failed";
+      const status = attempts >= MAX_ATTEMPTS ? "failed" : "pending";
+      await db`UPDATE factory_request_messages SET delivery_status=${status}, attempts=${attempts}, last_error=${code}, updated_at=NOW() WHERE id=${messageId}`;
+      console.error("factory_request_reply_delivery_failed", { messageId, attempts, errorType: error instanceof Error ? error.name : "unknown" });
+      failed++;
+    }
+  }
+  return { delivered, failed };
+}
+
+// Reads the issue comments of every open request, records any agent reply once
+// and delivers it. Bounded: a handful of issues per pass, one page each.
+export async function processRequestBridge(
+  db: Query,
+  config: BridgeConfig | null,
+  fetcher: Fetcher = fetch,
+): Promise<{ polled: number; recorded: number; delivered: number; failed: number }> {
+  if (!config) return { polled: 0, recorded: 0, delivered: 0, failed: 0 };
+  await ensureRequestBridgeSchema(db);
+  const open = await db`
+    SELECT r.id AS request_id, r.reply_cursor_at, r.created_at, o.issue_number
+    FROM factory_edit_requests r
+    JOIN factory_github_edit_outbox o ON o.request_id=r.id AND o.issue_number IS NOT NULL
+    WHERE r.status IN ('pending','in_progress')
+    ORDER BY o.updated_at DESC
+    LIMIT ${MAX_POLLED_REQUESTS}
+  `;
+  let recorded = 0;
+  for (const row of open) {
+    const issueNumber = Number(row.issue_number);
+    if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) continue;
+    const since = row.reply_cursor_at ? new Date(String(row.reply_cursor_at)).toISOString() : new Date(String(row.created_at)).toISOString();
+    const params = new URLSearchParams({ since, per_page: "30", sort: "created", direction: "asc" });
+    let comments: any[] = [];
+    try {
+      const result = await githubCall(config, `/repos/${config.repo}/issues/${issueNumber}/comments?${params.toString()}`, {}, fetcher);
+      comments = Array.isArray(result) ? result : [];
+    } catch (error) {
+      console.error("factory_request_bridge_poll_failed", { issueNumber, errorType: error instanceof Error ? error.name : "unknown" });
+      continue;
+    }
+    let newest = "";
+    for (const comment of comments) {
+      const createdAt = String(comment?.created_at ?? "");
+      if (createdAt && (!newest || createdAt > newest)) newest = createdAt;
+      const parsed = parseAgentReply(comment?.body);
+      if (!parsed || parsed.requestId !== String(row.request_id)) continue;
+      if (await recordAgentReply(db, { requestId: parsed.requestId, commentId: Number(comment.id), text: parsed.text })) recorded++;
+    }
+    if (newest) {
+      await db`UPDATE factory_edit_requests SET reply_cursor_at=${newest}::timestamptz, updated_at=NOW() WHERE id=${String(row.request_id)}::uuid`;
+    }
+  }
+  const delivery = await deliverPending(db);
+  return { polled: open.length, recorded, delivered: delivery.delivered, failed: delivery.failed };
+}
+
+export async function processRequestBridgeSafely(db: Query, fetcher: Fetcher = fetch): Promise<void> {
+  try {
+    const { githubEditConfigFromEnv } = await import("./github-edit-intake.js");
+    const config = githubEditConfigFromEnv();
+    if (!config) return;
+    const result = await processRequestBridge(db, { repo: config.repo, token: config.token }, fetcher);
+    if (result.recorded || result.delivered || result.failed) {
+      console.warn("factory_request_bridge_processed", result);
+    }
+  } catch (error) {
+    console.error("factory_request_bridge_failed", { errorType: error instanceof Error ? error.name : "unknown" });
+  }
+}
+
+// The reverse path: a customer's answer, forwarded by their own bot, becomes a
+// comment on the same request. Only the open request of that one instance is
+// ever addressed, and the same Telegram message can never post twice.
+export async function appendUserMessage(
+  db: Query,
+  config: BridgeConfig | null,
+  input: { instanceId: string; text: string; sourceMessageId: string },
+  fetcher: Fetcher = fetch,
+): Promise<{ appended: boolean; reason?: string }> {
+  if (!config) return { appended: false, reason: "bridge_disabled" };
+  if (!UUID_PATTERN.test(input.instanceId)) return { appended: false, reason: "invalid_instance" };
+  const clean = sanitizeRequestText(input.text).text.slice(0, MAX_REPLY_TEXT);
+  if (!clean) return { appended: false, reason: "empty" };
+  const rows = await db`
+    SELECT r.id AS request_id, o.issue_number
+    FROM factory_edit_requests r
+    JOIN factory_github_edit_outbox o ON o.request_id=r.id AND o.issue_number IS NOT NULL
+    WHERE r.instance_id=${input.instanceId}::uuid AND r.status IN ('pending','in_progress')
+    ORDER BY r.created_at DESC
+    LIMIT 1
+  `;
+  if (!rows.length) return { appended: false, reason: "no_open_request" };
+  const requestId = String(rows[0].request_id);
+  const issueNumber = Number(rows[0].issue_number);
+  const sourceKey = `tg:${String(input.sourceMessageId).slice(0, 60)}`;
+  const inserted = await db`
+    INSERT INTO factory_request_messages(request_id, direction, source_key, body_text, delivery_status)
+    VALUES (${requestId}::uuid, 'user', ${sourceKey}, ${clean}, 'pending')
+    ON CONFLICT (source_key) DO NOTHING
+    RETURNING id
+  `;
+  if (!inserted.length) return { appended: false, reason: "duplicate" };
+  const messageRowId = Number(inserted[0].id);
+  const body = [userMessageMarker(requestId, sourceKey), "", quoteCustomerText(clean), ""].join("\n");
+  try {
+    const comment = await githubCall(config, `/repos/${config.repo}/issues/${issueNumber}/comments`, {
+      method: "POST",
+      body: JSON.stringify({ body }),
+    }, fetcher);
+    await db`UPDATE factory_request_messages SET delivery_status='sent', issue_comment_id=${Number(comment?.id) || null}, sent_at=NOW(), updated_at=NOW() WHERE id=${messageRowId}`;
+    return { appended: true };
+  } catch (error) {
+    console.error("factory_request_user_message_post_failed", { requestId, errorType: error instanceof Error ? error.name : "unknown" });
+    await db`UPDATE factory_request_messages SET delivery_status='failed', last_error='issue_comment_failed', updated_at=NOW() WHERE id=${messageRowId}`;
+    return { appended: false, reason: "issue_comment_failed" };
+  }
+}

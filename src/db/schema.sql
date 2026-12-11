@@ -168,3 +168,26 @@ CREATE TABLE IF NOT EXISTS factory_intake_reads (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- The conversation around a request: the agent's reply that goes to the
+-- customer through their own bot, and the customer's answer that comes back to
+-- the issue. source_key makes each direction exactly-once: one row per GitHub
+-- comment, one row per Telegram message, whatever gets retried.
+ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS owner_chat_id BIGINT;
+ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS reply_cursor_at TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS factory_request_messages (
+  id BIGSERIAL PRIMARY KEY,
+  request_id UUID NOT NULL REFERENCES factory_edit_requests(id) ON DELETE CASCADE,
+  direction TEXT NOT NULL CHECK (direction IN ('agent','user')),
+  source_key TEXT NOT NULL UNIQUE,
+  issue_comment_id BIGINT,
+  body_text TEXT NOT NULL,
+  delivery_status TEXT NOT NULL CHECK (delivery_status IN ('pending','sent','failed','skipped')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  sent_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS factory_request_messages_request_idx ON factory_request_messages(request_id, created_at);
+CREATE INDEX IF NOT EXISTS factory_request_messages_status_idx ON factory_request_messages(direction, delivery_status);

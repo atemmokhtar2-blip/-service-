@@ -4,6 +4,7 @@ import { consumeEditCredit, getEditCreditStatus, transitionEditRequest } from ".
 import { enqueueEditIntakeSafely } from "./edit-intake.js";
 import { markIssueSync } from "./github-edit-intake.js";
 import { DECISION_LABELS, ensureIntakeGateSchema, loadIntakeRead, markIntakeDelivery, runIntakeGateSafely, type IntakeGateResult } from "./intake-gate.js";
+import { ensureRequestBridgeSchema } from "./request-bridge.js";
 import { escapeHtml } from "./html.js";
 import { buildManagedInstanceText } from "./instance-screen.js";
 import {
@@ -84,6 +85,7 @@ export async function ensureEditSchema(): Promise<void> {
   await sql`ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS template_commit_at TIMESTAMPTZ`;
   await ensureInstanceSwitchSchema(sql);
   await ensureIntakeGateSchema(sql);
+  await ensureRequestBridgeSchema(sql);
 }
 
 async function ensurePublicCode(instanceId: string, ownerId: number): Promise<string> {
@@ -241,6 +243,13 @@ export async function confirmEditRequest(user: TelegramUser, chatId: number, mes
     adminIdsConfigured: adminIdsRaw.length > 0, adminCount: admins.length,
   });
   await sendMessage(token(), chatId, `تم إرسال طلب التعديل بنجاح.\nرمز نسختك: <code>${code}</code>\nرقم الطلب: <code>${requestId.slice(0,8).toUpperCase()}</code>\nسيتم إشعارك عند بدء التنفيذ أو اكتماله.`);
+  // Where the reply goes: the customer's chat in their own bot. Stored with
+  // the request so a reply can never be addressed from the text of a message.
+  try {
+    await sql`UPDATE factory_edit_requests SET owner_chat_id=${chatId} WHERE id=${requestId}::uuid`;
+  } catch (error) {
+    console.error("factory_edit_owner_chat_not_stored", { requestId, errorType: error instanceof Error ? error.name : "unknown" });
+  }
   // Read the request before anyone acts on it. The customer's words are data:
   // this produces the structured read and the one reply the customer gets back,
   // and it can never widen the scope, the credit source or a switch. Failures

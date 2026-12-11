@@ -5,6 +5,7 @@ import { confirmDeleteBot, deleteBotFromFactory, retryProvision, showInstance, s
 import { cancelEditRequest, captureEditText, confirmEditRequest, ensureEditSchema, handleAdminEditAction, handleIntakeAdminAction, hasEditDraft, showEditPurchaseInfo, showManagedInstance, startEditRequest, grantPaidCredits, setInstanceSwitchFromAdmin } from "../src/edits.js";
 import { processEditIntakeOutboxSafely } from "../src/edit-intake.js";
 import { processGitHubEditOutboxSafely } from "../src/github-edit-intake.js";
+import { processRequestBridgeSafely } from "../src/request-bridge.js";
 
 export const config = { api: { bodyParser: { sizeLimit: "1mb" } } };
 
@@ -127,6 +128,10 @@ export default async function handler(req: IncomingMessage & { body?: TelegramUp
     // feature is enabled; guarded so it can never fail the update.
     await processEditIntakeOutboxSafely(sql);
     await processGitHubEditOutboxSafely(sql, 5_000);
+    // Picks up a reply the agent wrote on an open issue and delivers it once,
+    // then retries any delivery that did not land. Guarded: it can never fail
+    // the update.
+    await processRequestBridgeSafely(sql);
     res.statusCode = 200; res.end("OK");
   } catch (error) {
     if (claimedUpdateId !== null) {
