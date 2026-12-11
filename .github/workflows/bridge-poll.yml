@@ -1,21 +1,19 @@
 name: Reply bridge poll
 
-# Delivery must not depend on the factory bot receiving a message. GitHub's
-# scheduler is the clock: every 5 minutes it asks the factory to drain the
-# bridge, and a new comment fires the same drain immediately, so an agent reply
-# reaches the customer in seconds rather than on the next tick. The drain is
-# idempotent (one row per comment id, one per message id), so an extra or
-# overlapping run can never send the same reply twice.
+# The agent delivers a reply itself, straight to the owner's chat, with a key
+# that makes a second send impossible. This workflow is only the safety net for
+# what that call missed: a reply written while the direct path was down, or a
+# customer message that arrived before the issue existed. It runs on a slow
+# clock and on demand, never on every comment, so the direct send is the path
+# that delivers rather than something racing the drain.
 #
 # No shared secret is stored for this. The job mints a short-lived GitHub OIDC
 # token for the factory-bridge audience, and the factory verifies its signature
 # against GitHub's published keys plus the repository claim.
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/10 * * * *"
   workflow_dispatch: {}
-  issue_comment:
-    types: [created]
 
 permissions:
   contents: read
@@ -25,21 +23,7 @@ jobs:
   poll:
     runs-on: ubuntu-latest
     steps:
-      # A comment that is the customer's own message, already forwarded to the
-      # issue, has no reply waiting: skip it and save a run.
-      - name: Does this comment need a drain
-        id: guard
-        env:
-          COMMENT_BODY: ${{ github.event.comment.body }}
-        run: |
-          set -euo pipefail
-          skip=0
-          if [ -n "${COMMENT_BODY:-}" ] && printf '%s' "$COMMENT_BODY" | head -n 1 | grep -q 'xelvor-user-message'; then
-            skip=1
-          fi
-          echo "skip=$skip" >> "$GITHUB_OUTPUT"
       - name: Ask the factory to drain the reply bridge
-        if: steps.guard.outputs.skip != '1'
         env:
           BRIDGE_POLL_URL: ${{ vars.BRIDGE_POLL_URL || 'https://bot-factory-gamma.vercel.app/api/bridge-cron' }}
         run: |
@@ -47,6 +31,6 @@ jobs:
           token=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=factory-bridge" | python3 -c 'import sys,json;print(json.load(sys.stdin)["value"])')
           if [ -z "$token" ]; then echo "no OIDC token issued"; exit 1; fi
-          status=$(curl -s -o /tmp/out -w '%{http_code}' -H "Authorization: Bearer $token" "$BRIDGE_POLL_URL")
+          status=$(curl -s -o /tmp/out -w '%{http_code}' -X POST -H "Authorization: Bearer $token" "$BRIDGE_POLL_URL")
           echo "status=$status body=$(head -c 200 /tmp/out)"
           if [ "$status" != "200" ]; then exit 1; fi
