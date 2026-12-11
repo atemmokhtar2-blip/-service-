@@ -25,9 +25,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   const supplied = String(req.headers["authorization"] ?? "");
   const bearer = supplied.startsWith("Bearer ") ? supplied.slice(7) : "";
   const cronOk = Boolean(secret) && supplied === `Bearer ${secret}`;
-  const drainOk = !cronOk && matchesDrainToken(bearer, process.env.BRIDGE_DRAIN_TOKEN);
-  const actionsOk = !cronOk && !drainOk && await verifyGitHubActionsToken(bearer);
-  if (!cronOk && !drainOk && !actionsOk) {
+  // An agent holds the read token in its vault and can drain with one call, so
+  // the clock does not depend on GitHub's scheduler, which does not fire
+  // reliably. Same constant-time comparison, same fail-closed default.
+  const agentOk = !cronOk && (matchesDrainToken(bearer, process.env.BRIDGE_DRAIN_TOKEN)
+    || matchesDrainToken(bearer, process.env.ADMIN_READ_TOKEN));
+  const actionsOk = !cronOk && !agentOk && await verifyGitHubActionsToken(bearer);
+  if (!cronOk && !agentOk && !actionsOk) {
     res.statusCode = 401; res.end(JSON.stringify({ error: "unauthorized" }));
     return;
   }
