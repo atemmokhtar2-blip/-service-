@@ -127,6 +127,40 @@ test('an agent reply reaches the customer chat once, through their own bot', asy
   } finally { globalThis.fetch = original; await f.pg.close(); }
 });
 
+test('a request with no recorded chat id is skipped once, never guessed and never retried', async () => {
+  const f = await fixture();
+  const calls = [];
+  const original = globalThis.fetch;
+  try {
+    const a = await f.make(1, 'XV-AAAA1111', 501);
+    await f.pg.query('UPDATE factory_edit_requests SET owner_chat_id=NULL WHERE id=$1', [a.requestId]);
+    globalThis.fetch = async (url, init = {}) => {
+      const target = String(url);
+      calls.push(target);
+      if (target.includes('api.github.com')) {
+        return new Response(JSON.stringify([
+          { id: 9200, body: `${agentReplyMarker(a.requestId)}\nرد قديم`, created_at: '2026-12-11T09:20:00Z' },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+    };
+    const config = { repo: 'owner/repo', token: 'test-token' };
+    const first = await processRequestBridge(f.db, config);
+    assert.equal(first.recorded, 1);
+    assert.equal(calls.filter((call) => call.includes('api.telegram.org')).length, 0, 'nothing is sent to a guessed chat');
+    const rows = await f.db`SELECT delivery_status, attempts, last_error FROM factory_request_messages WHERE direction='agent'`;
+    assert.equal(rows[0].delivery_status, 'skipped');
+    assert.equal(Number(rows[0].attempts), 1);
+    assert.equal(rows[0].last_error, 'no_owner_chat');
+    // A later pass neither re-sends it nor keeps trying.
+    await processRequestBridge(f.db, config);
+    assert.equal(calls.filter((call) => call.includes('api.telegram.org')).length, 0);
+    const after = await f.db`SELECT delivery_status, attempts FROM factory_request_messages WHERE direction='agent'`;
+    assert.equal(after[0].delivery_status, 'skipped');
+    assert.equal(Number(after[0].attempts), 1);
+  } finally { globalThis.fetch = original; await f.pg.close(); }
+});
+
 test('a reply for one request never reaches another customer', async () => {
   const f = await fixture();
   const calls = [];

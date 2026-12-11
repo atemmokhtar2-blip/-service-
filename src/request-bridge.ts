@@ -131,7 +131,7 @@ export async function recordAgentReply(
 
 async function deliverPending(db: Query, limit = 10): Promise<{ delivered: number; failed: number }> {
   const pending = await db`
-    SELECT m.id, m.body_text, m.attempts, r.owner_chat_id, r.owner_telegram_id, i.encrypted_token
+    SELECT m.id, m.body_text, m.attempts, r.owner_chat_id, i.encrypted_token
     FROM factory_request_messages m
     JOIN factory_edit_requests r ON r.id=m.request_id
     JOIN factory_instances i ON i.id=r.instance_id
@@ -142,11 +142,20 @@ async function deliverPending(db: Query, limit = 10): Promise<{ delivered: numbe
   let delivered = 0;
   let failed = 0;
   for (const row of pending) {
-    const chatId = Number(row.owner_chat_id ?? row.owner_telegram_id);
     const messageId = Number(row.id);
     const attempts = Number(row.attempts) + 1;
-    if (!Number.isSafeInteger(chatId) || chatId <= 0 || !row.encrypted_token) {
-      await db`UPDATE factory_request_messages SET delivery_status='failed', attempts=${attempts}, last_error='no_chat_or_token', updated_at=NOW() WHERE id=${messageId}`;
+    // The chat id is the one recorded when the request was created. There is
+    // no fallback and no guess: a request from before that was recorded has
+    // nowhere certain to go, so its reply is skipped once, permanently, and
+    // said so in the row. A skip is terminal, never a retry loop.
+    const chatId = row.owner_chat_id === null || row.owner_chat_id === undefined ? 0 : Number(row.owner_chat_id);
+    if (!Number.isSafeInteger(chatId) || chatId <= 0) {
+      await db`UPDATE factory_request_messages SET delivery_status='skipped', attempts=${attempts}, last_error='no_owner_chat', updated_at=NOW() WHERE id=${messageId}`;
+      console.warn("factory_request_reply_skipped", { messageId, reason: "no_owner_chat" });
+      continue;
+    }
+    if (!row.encrypted_token) {
+      await db`UPDATE factory_request_messages SET delivery_status='failed', attempts=${attempts}, last_error='no_bot_token', updated_at=NOW() WHERE id=${messageId}`;
       failed++;
       continue;
     }
