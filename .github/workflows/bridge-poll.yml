@@ -2,8 +2,10 @@ name: Reply bridge poll
 
 # Delivery must not depend on the factory bot receiving a message. GitHub's
 # scheduler is the clock: every 5 minutes it asks the factory to drain the
-# bridge. The drain is idempotent (one row per comment id, one per message id),
-# so an extra or overlapping run can never send the same reply twice.
+# bridge, and a new comment fires the same drain immediately, so an agent reply
+# reaches the customer in seconds rather than on the next tick. The drain is
+# idempotent (one row per comment id, one per message id), so an extra or
+# overlapping run can never send the same reply twice.
 #
 # No shared secret is stored for this. The job mints a short-lived GitHub OIDC
 # token for the factory-bridge audience, and the factory verifies its signature
@@ -12,6 +14,8 @@ on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch: {}
+  issue_comment:
+    types: [created]
 
 permissions:
   contents: read
@@ -21,7 +25,21 @@ jobs:
   poll:
     runs-on: ubuntu-latest
     steps:
+      # A comment that is the customer's own message, already forwarded to the
+      # issue, has no reply waiting: skip it and save a run.
+      - name: Does this comment need a drain
+        id: guard
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+          skip=0
+          if [ -n "${COMMENT_BODY:-}" ] && printf '%s' "$COMMENT_BODY" | head -n 1 | grep -q 'xelvor-user-message'; then
+            skip=1
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
       - name: Ask the factory to drain the reply bridge
+        if: steps.guard.outputs.skip != '1'
         env:
           BRIDGE_POLL_URL: ${{ vars.BRIDGE_POLL_URL || 'https://bot-factory-gamma.vercel.app/api/bridge-cron' }}
         run: |
