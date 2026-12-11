@@ -1,4 +1,10 @@
+import { setDefaultResultOrder } from "node:dns";
 import { isAllowedChannelMember } from "./subscription.js";
+
+// Telegram publishes IPv6 addresses that some hosts cannot route to, and a send
+// that never leaves the host is not a delivery. The build script pins IPv4
+// first for exactly this reason; the send path does the same.
+try { setDefaultResultOrder("ipv4first"); } catch { /* older runtime: keep the default order */ }
 
 const API = "https://api.telegram.org";
 

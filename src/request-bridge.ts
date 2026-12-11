@@ -225,7 +225,15 @@ async function deliverPending(db: Query, limit = 50): Promise<{ delivered: numbe
         || code === "telegram_sendMessage_failed_400" || code === "telegram_sendMessage_failed_403";
       const status = permanent || attempts >= MAX_ATTEMPTS ? "failed" : "pending";
       await db`UPDATE factory_request_messages SET delivery_status=${status}, last_error=${code}, updated_at=NOW() WHERE id=${messageId}`;
-      console.error("factory_request_reply_delivery_failed", { messageId, attempts, code, detail, errorType: error instanceof Error ? error.name : "unknown" });
+      // Without the cause, "fetch failed" names nothing: it can be DNS, a
+      // refused connection, a route that does not exist or a reset. The cause
+      // code (ENETUNREACH, ECONNRESET, ETIMEDOUT) is what makes the next one
+      // diagnosable, and it is not a secret.
+      const cause = (error as { cause?: unknown })?.cause as { code?: string; name?: string; message?: string } | undefined;
+      const causeText = cause
+        ? `${cause.code ?? cause.name ?? "cause"}:${String(cause.message ?? "").replace(/[\u0000-\u001f]/g, " ").slice(0, 60)}`
+        : "";
+      console.error("factory_request_reply_delivery_failed", { messageId, attempts, code, detail, cause: causeText, errorType: error instanceof Error ? error.name : "unknown" });
       failed++;
     }
   });

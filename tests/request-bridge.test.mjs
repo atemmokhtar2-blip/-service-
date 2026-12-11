@@ -140,6 +140,54 @@ test('an agent reply reaches the customer chat once, through the factory bot', a
   } finally { globalThis.fetch = original; await f.pg.close(); }
 });
 
+test('a send that dies on the network stays pending and the next drain sends it', async () => {
+  const f = await fixture();
+  const sends = [];
+  const original = globalThis.fetch;
+  let attempt = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.includes('api.github.com')) {
+      const requestId = f.ids.a.requestId;
+      // The comment is only seen once; the retry must not need a new one.
+      return new Response(JSON.stringify(attempt === 0 ? [
+        { id: 9201, body: `${agentReplyMarker(requestId)}\nهبدأ فيه حالا.`, created_at: '2026-12-11T16:20:00Z' },
+      ] : []), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    attempt += 1;
+    sends.push(target);
+    if (attempt === 1) {
+      // Exactly what the runtime threw: a network-level TypeError.
+      const error = new TypeError('fetch failed');
+      error.cause = { code: 'ENETUNREACH', message: 'connect ENETUNREACH 2001:67c:4e8:f004::9:443' };
+      throw error;
+    }
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 9 } }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  try {
+    const a = await f.make(1, 'XV-AAAA1111', 501);
+    f.ids = { a };
+    const config = { repo: 'owner/repo', token: 'test-token' };
+    const first = await processRequestBridge(f.db, config);
+    assert.equal(first.recorded, 1);
+    assert.equal(first.delivered, 0);
+    assert.equal(first.failed, 1);
+    const afterFailure = await f.db`SELECT delivery_status, attempts FROM factory_request_messages WHERE direction='agent'`;
+    assert.equal(afterFailure[0].delivery_status, 'pending', 'a network failure is retryable, not permanent');
+    assert.equal(Number(afterFailure[0].attempts), 1);
+
+    // The next drain, with no new comment and no new message, sends it.
+    const second = await processRequestBridge(f.db, config);
+    assert.equal(second.recorded, 0);
+    assert.equal(second.delivered, 1);
+    assert.equal(second.failed, 0);
+    const afterRetry = await f.db`SELECT delivery_status, attempts FROM factory_request_messages WHERE direction='agent'`;
+    assert.equal(afterRetry[0].delivery_status, 'sent');
+    assert.equal(Number(afterRetry[0].attempts), 2);
+    assert.equal(sends.length, 2);
+  } finally { globalThis.fetch = original; await f.pg.close(); }
+});
+
 test('two drains at once never send the same reply twice', async () => {
   const f = await fixture();
   const sends = [];
