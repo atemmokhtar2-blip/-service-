@@ -12,6 +12,7 @@ export type AdminInstanceRow = {
   template_key: string;
   bot_username: string | null;
   status: string;
+  safe_error_code?: string | null;
   created_at: string | Date | null;
   updated_at: string | Date | null;
   last_message_at?: string | Date | null;
@@ -33,6 +34,7 @@ export type InstanceReport = {
   template_title: string | null;
   bot_username: string | null;
   status: string;
+  error: string | null;
   created_at: string | null;
   last_activity: string | null;
   url: string | null;
@@ -82,6 +84,7 @@ export function buildInstanceReport(
       template_title: templateTitle(templateKey),
       bot_username: row.bot_username ? String(row.bot_username) : null,
       status: String(row.status),
+      error: row.safe_error_code ? String(row.safe_error_code) : null,
       created_at: iso(row.created_at),
       last_activity: activity,
       url: templateHealth.url,

@@ -40,7 +40,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   try {
     const rows = (scope === "all"
       ? await sql`
-          SELECT i.owner_telegram_id, i.public_code, i.template_key, i.bot_username, i.status, i.created_at, i.updated_at,
+          SELECT i.owner_telegram_id, i.public_code, i.template_key, i.bot_username, i.status, i.safe_error_code, i.created_at, i.updated_at,
             (SELECT max(m.created_at) FROM factory_request_messages m
               JOIN factory_edit_requests r ON r.id = m.request_id
               WHERE r.owner_telegram_id = i.owner_telegram_id) AS last_message_at,
@@ -50,7 +50,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           ORDER BY i.owner_telegram_id, i.created_at DESC
         `
       : await sql`
-          SELECT i.owner_telegram_id, i.public_code, i.template_key, i.bot_username, i.status, i.created_at, i.updated_at,
+          SELECT i.owner_telegram_id, i.public_code, i.template_key, i.bot_username, i.status, i.safe_error_code, i.created_at, i.updated_at,
             (SELECT max(m.created_at) FROM factory_request_messages m
               JOIN factory_edit_requests r ON r.id = m.request_id
               WHERE r.owner_telegram_id = i.owner_telegram_id) AS last_message_at,

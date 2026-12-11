@@ -52,7 +52,7 @@ test('the report carries no token or secret field, whatever the row holds', () =
   const text = JSON.stringify(report);
   assert.doesNotMatch(text, /v1:abc|123:secret/);
   assert.deepEqual(Object.keys(report).sort(), [
-    'bot_username', 'created_at', 'health', 'last_activity', 'owner', 'public_code', 'status', 'template', 'template_title', 'url',
+    'bot_username', 'created_at', 'error', 'health', 'last_activity', 'owner', 'public_code', 'status', 'template', 'template_title', 'url',
   ].sort());
 });
 
