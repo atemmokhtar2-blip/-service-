@@ -454,12 +454,27 @@ export async function appendOwnerAnswer(
   const rows = await db`
     SELECT r.id AS request_id, r.instance_id, o.issue_number
     FROM factory_edit_requests r
-    JOIN factory_github_edit_outbox o ON o.request_id=r.id AND o.issue_number IS NOT NULL
+    LEFT JOIN factory_github_edit_outbox o ON o.request_id=r.id
     WHERE r.owner_telegram_id=${ownerId} AND r.status IN ('pending','in_progress')
     ORDER BY r.created_at DESC
     LIMIT 1
   `;
   if (!rows.length) return { appended: false, reason: "no_open_request" };
+  // The thread exists but its issue has not been created yet: the first message
+  // opens the request, and the next one can arrive before the drain has made the
+  // issue. Folding it into the request text keeps the customer's words instead
+  // of dropping them; the agent reads them in the issue body.
+  if (rows[0].issue_number === null || rows[0].issue_number === undefined) {
+    const folded = await db`
+      UPDATE factory_edit_requests
+      SET request_text = left(request_text || ${"\n\n"} || ${clean}, 4000), updated_at=NOW()
+      WHERE id=${String(rows[0].request_id)}::uuid
+      RETURNING id
+    `;
+    if (!folded.length) return { appended: false, reason: "no_open_request" };
+    console.info("factory_request_answer_folded_before_issue", { requestId: String(rows[0].request_id) });
+    return { appended: true };
+  }
   const requestId = String(rows[0].request_id);
   const issueNumber = Number(rows[0].issue_number);
   const sourceKey = `tg:${String(input.sourceMessageId).slice(0, 60)}`;

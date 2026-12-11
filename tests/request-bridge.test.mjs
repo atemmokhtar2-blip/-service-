@@ -486,12 +486,15 @@ test('the conversation entry point opens a request or continues the open one', a
     await f.pg.query(`UPDATE factory_edit_requests SET status='completed' WHERE id=$1`, [a.requestId]);
     assert.equal(await handleOwnerConversation(f.db, { ownerTelegramId: 1, text: 'عايز أغير رسالة الترحيب', sourceMessageId: 'x1' }), true);
     assert.equal(posts.length, 0);
-    // The outbox pass gives the new request its issue; until then a message has
-    // nowhere to be appended and is deliberately not posted anywhere.
-    const opened = await f.db`SELECT id FROM factory_edit_requests WHERE owner_telegram_id=1 AND status='pending' LIMIT 1`;
+    // The outbox pass gives the new request its issue. Until it does, a message
+    // has nowhere to be posted, so it is folded into the request text instead of
+    // being dropped: the agent reads it in the issue body.
+    const opened = await f.db`SELECT id, request_text FROM factory_edit_requests WHERE owner_telegram_id=1 AND status='pending' LIMIT 1`;
     const openedId = String(opened[0].id);
-    assert.equal(await handleOwnerConversation(f.db, { ownerTelegramId: 1, text: 'وكمان أضيف زر', sourceMessageId: 'x0' }), false);
+    assert.equal(await handleOwnerConversation(f.db, { ownerTelegramId: 1, text: 'وكمان أضيف زر', sourceMessageId: 'x0' }), true);
     assert.equal(posts.length, 0);
+    const folded = await f.db`SELECT request_text FROM factory_edit_requests WHERE id=${openedId}::uuid`;
+    assert.ok(String(folded[0].request_text).includes('وكمان أضيف زر'));
     await f.pg.query(`INSERT INTO factory_github_edit_outbox(request_id, status, issue_number) VALUES ($1,'sent',777)`, [openedId]);
     assert.equal(await handleOwnerConversation(f.db, { ownerTelegramId: 1, text: 'وكمان أضيف زر', sourceMessageId: 'x2' }), true);
     assert.equal(posts.length, 1);

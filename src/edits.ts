@@ -132,7 +132,8 @@ export async function showManagedInstance(user: TelegramUser, chatId: number, te
     activeSwitches,
   });
   const keyboard: InlineButton[][] = [
-    [{ text: "⚙️ تعديل على نسختك", callback_data: `edit_start:${row.id}`, style: "success" }],
+    // The conversation is the way to ask for a change now, so the old button
+    // that opened a separate edit flow is gone.
     [{ text: "🗑 حذف البوت من المصنع", callback_data: `delete_bot:${templateKey}`, style: "danger" }],
     [{ text: "العودة إلى بوتاتي", callback_data: "my_bots" }],
   ];
