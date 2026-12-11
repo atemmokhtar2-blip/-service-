@@ -13,7 +13,6 @@
 // A retried webhook, a repeated poll or a lost response all land on the same
 // row, so nothing is delivered twice.
 
-import { decryptToken } from "./security.js";
 import { escapeHtml } from "./html.js";
 import { sanitizeRequestText } from "./intake-gate.js";
 import { sendMessage } from "./telegram.js";
@@ -130,11 +129,14 @@ export async function recordAgentReply(
 }
 
 async function deliverPending(db: Query, limit = 10): Promise<{ delivered: number; failed: number }> {
+  // The reply goes out from the FACTORY bot, in the customer's own private
+  // chat with it: that is the conversation they started the request in, and
+  // the only chat the factory is certain about. The managed bot is not used
+  // for this at all.
   const pending = await db`
-    SELECT m.id, m.body_text, m.attempts, r.owner_chat_id, i.encrypted_token
+    SELECT m.id, m.body_text, m.attempts, r.owner_telegram_id
     FROM factory_request_messages m
     JOIN factory_edit_requests r ON r.id=m.request_id
-    JOIN factory_instances i ON i.id=r.instance_id
     WHERE m.direction='agent' AND m.delivery_status='pending' AND m.attempts < ${MAX_ATTEMPTS}
     ORDER BY m.created_at ASC
     LIMIT ${limit}
@@ -144,25 +146,23 @@ async function deliverPending(db: Query, limit = 10): Promise<{ delivered: numbe
   for (const row of pending) {
     const messageId = Number(row.id);
     const attempts = Number(row.attempts) + 1;
-    // The chat id is the one recorded when the request was created. There is
-    // no fallback and no guess: a request from before that was recorded has
-    // nowhere certain to go, so its reply is skipped once, permanently, and
-    // said so in the row. A skip is terminal, never a retry loop.
-    const chatId = row.owner_chat_id === null || row.owner_chat_id === undefined ? 0 : Number(row.owner_chat_id);
+    // The owner id IS the private chat id with the factory bot, recorded when
+    // the request was created. Nothing is guessed and nothing is decrypted.
+    const chatId = Number(row.owner_telegram_id);
     if (!Number.isSafeInteger(chatId) || chatId <= 0) {
       await db`UPDATE factory_request_messages SET delivery_status='skipped', attempts=${attempts}, last_error='no_owner_chat', updated_at=NOW() WHERE id=${messageId}`;
       console.warn("factory_request_reply_skipped", { messageId, reason: "no_owner_chat" });
       continue;
     }
-    if (!row.encrypted_token) {
-      await db`UPDATE factory_request_messages SET delivery_status='failed', attempts=${attempts}, last_error='no_bot_token', updated_at=NOW() WHERE id=${messageId}`;
+    const factoryBotToken = (process.env.FACTORY_BOT_TOKEN ?? "").trim();
+    if (!factoryBotToken) {
+      await db`UPDATE factory_request_messages SET delivery_status='failed', attempts=${attempts}, last_error='factory_bot_token_missing', updated_at=NOW() WHERE id=${messageId}`;
+      console.error("factory_request_reply_delivery_failed", { messageId, attempts, code: "factory_bot_token_missing" });
       failed++;
       continue;
     }
     try {
-      // The customer's own bot, and only theirs: the token is that instance's.
-      const botToken = decryptToken(String(row.encrypted_token));
-      await sendMessage(botToken, chatId, escapeHtml(String(row.body_text)));
+      await sendMessage(factoryBotToken, chatId, escapeHtml(String(row.body_text)));
       await db`UPDATE factory_request_messages SET delivery_status='sent', attempts=${attempts}, sent_at=NOW(), last_error=NULL, updated_at=NOW() WHERE id=${messageId}`;
       delivered++;
     } catch (error) {
@@ -304,5 +304,85 @@ export async function appendUserMessage(
     console.error("factory_request_user_message_post_failed", { requestId, errorType: error instanceof Error ? error.name : "unknown" });
     await db`UPDATE factory_request_messages SET delivery_status='failed', last_error='issue_comment_failed', updated_at=NOW() WHERE id=${messageRowId}`;
     return { appended: false, reason: "issue_comment_failed" };
+  }
+}
+
+// The reverse path for the factory-bot loop: the customer answers in their own
+// chat with the FACTORY bot, so the factory's own webhook hands that text to
+// the request it belongs to. Only an open request of that same owner is ever
+// addressed, and the same Telegram message can never post twice.
+export async function appendOwnerAnswer(
+  db: Query,
+  config: BridgeConfig | null,
+  input: { ownerTelegramId: number; text: string; sourceMessageId: string },
+  fetcher: Fetcher = fetch,
+): Promise<{ appended: boolean; reason?: string }> {
+  if (!config) return { appended: false, reason: "bridge_disabled" };
+  const ownerId = Number(input.ownerTelegramId);
+  if (!Number.isSafeInteger(ownerId) || ownerId <= 0) return { appended: false, reason: "invalid_owner" };
+  const clean = sanitizeRequestText(input.text).text.slice(0, MAX_REPLY_TEXT);
+  if (!clean) return { appended: false, reason: "empty" };
+  const rows = await db`
+    SELECT r.id AS request_id, r.instance_id, o.issue_number
+    FROM factory_edit_requests r
+    JOIN factory_github_edit_outbox o ON o.request_id=r.id AND o.issue_number IS NOT NULL
+    WHERE r.owner_telegram_id=${ownerId} AND r.status IN ('pending','in_progress')
+    ORDER BY r.created_at DESC
+    LIMIT 1
+  `;
+  if (!rows.length) return { appended: false, reason: "no_open_request" };
+  const requestId = String(rows[0].request_id);
+  const issueNumber = Number(rows[0].issue_number);
+  const sourceKey = `tg:${String(input.sourceMessageId).slice(0, 60)}`;
+  const inserted = await db`
+    INSERT INTO factory_request_messages(request_id, direction, source_key, body_text, delivery_status)
+    VALUES (${requestId}::uuid, 'user', ${sourceKey}, ${clean}, 'pending')
+    ON CONFLICT (source_key) DO NOTHING
+    RETURNING id
+  `;
+  if (!inserted.length) return { appended: false, reason: "duplicate" };
+  const messageRowId = Number(inserted[0].id);
+  const body = [userMessageMarker(requestId, sourceKey), "", quoteCustomerText(clean), ""].join("\n");
+  try {
+    const comment = await githubCall(config, `/repos/${config.repo}/issues/${issueNumber}/comments`, {
+      method: "POST",
+      body: JSON.stringify({ body }),
+    }, fetcher);
+    await db`UPDATE factory_request_messages SET delivery_status='sent', issue_comment_id=${Number(comment?.id) || null}, sent_at=NOW(), updated_at=NOW() WHERE id=${messageRowId}`;
+    return { appended: true };
+  } catch (error) {
+    console.error("factory_request_user_message_post_failed", { requestId, errorType: error instanceof Error ? error.name : "unknown" });
+    await db`UPDATE factory_request_messages SET delivery_status='failed', last_error='issue_comment_failed', updated_at=NOW() WHERE id=${messageRowId}`;
+    return { appended: false, reason: "issue_comment_failed" };
+  }
+}
+
+// Called from the factory webhook for a plain private message: if that chat has
+// an open request whose instance has the reply switch on, the text belongs on
+// the request. Returns false when the message is ordinary bot traffic, so the
+// existing flow continues untouched.
+export async function appendOwnerAnswerSafely(
+  db: Query,
+  input: { ownerTelegramId: number; text: string; sourceMessageId: string; switchOn: (instanceId: string) => Promise<boolean> },
+  fetcher: Fetcher = fetch,
+): Promise<boolean> {
+  try {
+    const { githubEditConfigFromEnv } = await import("./github-edit-intake.js");
+    const config = githubEditConfigFromEnv();
+    if (!config) return false;
+    const rows = await db`
+      SELECT r.instance_id
+      FROM factory_edit_requests r
+      WHERE r.owner_telegram_id=${Number(input.ownerTelegramId)} AND r.status IN ('pending','in_progress')
+      ORDER BY r.created_at DESC
+      LIMIT 1
+    `;
+    if (!rows.length) return false;
+    if (!(await input.switchOn(String(rows[0].instance_id)))) return false;
+    const result = await appendOwnerAnswer(db, { repo: config.repo, token: config.token }, input, fetcher);
+    return result.appended;
+  } catch (error) {
+    console.error("factory_request_owner_answer_failed", { errorType: error instanceof Error ? error.name : "unknown" });
+    return false;
   }
 }

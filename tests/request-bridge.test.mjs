@@ -9,6 +9,7 @@ import { compiled } from './compiled-source.mjs';
 // exercised through the same transpiled copy the runtime uses.
 const {
   agentReplyMarker,
+  appendOwnerAnswer,
   appendUserMessage,
   ensureRequestBridgeSchema,
   parseAgentReply,
@@ -22,6 +23,8 @@ const { ensureGitHubEditOutboxSchema } = await import(compiled('github-edit-inta
 
 process.env.TOKEN_ENCRYPTION_KEY = 'a'.repeat(64);
 const BOT_TOKEN = '7654321098:AAF9xQzLmNoPqRsTuVwXyZaBcDeFgHiJkLm';
+// The reply goes out from the factory bot, in the owner's chat with it.
+process.env.FACTORY_BOT_TOKEN = BOT_TOKEN;
 
 function adapter(pg) {
   return async (strings, ...values) => {
@@ -90,7 +93,7 @@ test('the same agent comment is recorded once, whatever the poll repeats', async
   } finally { await f.pg.close(); }
 });
 
-test('an agent reply reaches the customer chat once, through their own bot', async () => {
+test('an agent reply reaches the customer chat once, through the factory bot', async () => {
   const f = await fixture();
   const calls = [];
   const original = globalThis.fetch;
@@ -115,8 +118,8 @@ test('an agent reply reaches the customer chat once, through their own bot', asy
     assert.equal(first.delivered, 1);
     const telegram = calls.filter((call) => call.target.includes('api.telegram.org'));
     assert.equal(telegram.length, 1);
-    assert.ok(telegram[0].target.includes(`/bot${BOT_TOKEN}/sendMessage`));
-    assert.equal(telegram[0].body.chat_id, 501);
+    assert.ok(telegram[0].target.includes(`/bot${BOT_TOKEN}/sendMessage`), 'sent by the factory bot');
+    assert.equal(telegram[0].body.chat_id, 1, 'the owner chat with the factory bot');
     assert.ok(telegram[0].body.text.includes('رسالة الترحيب'));
 
     // A second pass has nothing new to record and never re-sends.
@@ -127,37 +130,30 @@ test('an agent reply reaches the customer chat once, through their own bot', asy
   } finally { globalThis.fetch = original; await f.pg.close(); }
 });
 
-test('a request with no recorded chat id is skipped once, never guessed and never retried', async () => {
+test('the owner answer posts to the issue once and never twice', async () => {
   const f = await fixture();
-  const calls = [];
+  const posts = [];
   const original = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    posts.push({ target: String(url), body: init.body ? JSON.parse(String(init.body)) : null });
+    return new Response(JSON.stringify({ id: 5150 }), { status: 201 });
+  };
   try {
     const a = await f.make(1, 'XV-AAAA1111', 501);
-    await f.pg.query('UPDATE factory_edit_requests SET owner_chat_id=NULL WHERE id=$1', [a.requestId]);
-    globalThis.fetch = async (url, init = {}) => {
-      const target = String(url);
-      calls.push(target);
-      if (target.includes('api.github.com')) {
-        return new Response(JSON.stringify([
-          { id: 9200, body: `${agentReplyMarker(a.requestId)}\nرد قديم`, created_at: '2026-12-11T09:20:00Z' },
-        ]), { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
-    };
     const config = { repo: 'owner/repo', token: 'test-token' };
-    const first = await processRequestBridge(f.db, config);
-    assert.equal(first.recorded, 1);
-    assert.equal(calls.filter((call) => call.includes('api.telegram.org')).length, 0, 'nothing is sent to a guessed chat');
-    const rows = await f.db`SELECT delivery_status, attempts, last_error FROM factory_request_messages WHERE direction='agent'`;
-    assert.equal(rows[0].delivery_status, 'skipped');
-    assert.equal(Number(rows[0].attempts), 1);
-    assert.equal(rows[0].last_error, 'no_owner_chat');
-    // A later pass neither re-sends it nor keeps trying.
-    await processRequestBridge(f.db, config);
-    assert.equal(calls.filter((call) => call.includes('api.telegram.org')).length, 0);
-    const after = await f.db`SELECT delivery_status, attempts FROM factory_request_messages WHERE direction='agent'`;
-    assert.equal(after[0].delivery_status, 'skipped');
-    assert.equal(Number(after[0].attempts), 1);
+    const first = await appendOwnerAnswer(f.db, config, { ownerTelegramId: 1, text: 'تمام، النص: «أهلاً»', sourceMessageId: 'm-1' });
+    assert.equal(first.appended, true);
+    assert.equal(posts.length, 1);
+    assert.ok(posts[0].target.endsWith(`/issues/${a.issueNumber}/comments`));
+    assert.ok(posts[0].body.body.includes(`xelvor-user-message:${a.requestId}:tg:m-1`));
+    const again = await appendOwnerAnswer(f.db, config, { ownerTelegramId: 1, text: 'تمام، النص: «أهلاً»', sourceMessageId: 'm-1' });
+    assert.equal(again.appended, false);
+    assert.equal(again.reason, 'duplicate');
+    assert.equal(posts.length, 1);
+    const rows = await f.db`SELECT direction, delivery_status FROM factory_request_messages`;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].direction, 'user');
+    assert.equal(rows[0].delivery_status, 'sent');
   } finally { globalThis.fetch = original; await f.pg.close(); }
 });
 
