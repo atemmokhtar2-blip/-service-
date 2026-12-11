@@ -182,7 +182,7 @@ CREATE TABLE IF NOT EXISTS factory_request_messages (
   source_key TEXT NOT NULL UNIQUE,
   issue_comment_id BIGINT,
   body_text TEXT NOT NULL,
-  delivery_status TEXT NOT NULL CHECK (delivery_status IN ('pending','sent','failed','skipped')),
+  delivery_status TEXT NOT NULL CHECK (delivery_status IN ('pending','sending','sent','failed','skipped')),
   attempts INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),

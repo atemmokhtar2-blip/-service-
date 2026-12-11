@@ -140,6 +140,73 @@ test('an agent reply reaches the customer chat once, through the factory bot', a
   } finally { globalThis.fetch = original; await f.pg.close(); }
 });
 
+test('two drains at once never send the same reply twice', async () => {
+  const f = await fixture();
+  const sends = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.includes('api.github.com')) {
+      const requestId = f.ids.a.requestId;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return new Response(JSON.stringify([
+        { id: 9101, body: `${agentReplyMarker(requestId)}\nوصلني، هبدأ فيه دلوقتي.`, created_at: '2026-12-11T10:00:00Z' },
+      ]), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    sends.push({ target, body: init.body ? JSON.parse(String(init.body)) : null });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 2 } }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  try {
+    const a = await f.make(1, 'XV-AAAA1111', 501);
+    f.ids = { a };
+    const config = { repo: 'owner/repo', token: 'test-token' };
+    const [one, two] = await Promise.all([
+      processRequestBridge(f.db, config),
+      processRequestBridge(f.db, config),
+    ]);
+    assert.equal(one.recorded + two.recorded, 1, 'the comment is recorded once');
+    assert.equal(one.delivered + two.delivered, 1, 'and sent once');
+    assert.equal(sends.length, 1);
+    const rows = await f.db`SELECT delivery_status, attempts FROM factory_request_messages WHERE direction='agent'`;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].delivery_status, 'sent');
+    assert.equal(Number(rows[0].attempts), 1);
+  } finally { globalThis.fetch = original; await f.pg.close(); }
+});
+
+test('ten owners are answered in one drain, not one after another', async () => {
+  const f = await fixture();
+  const sends = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    if (target.includes('api.github.com')) {
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    sends.push(target);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 3 } }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  try {
+    for (let i = 0; i < 10; i += 1) {
+      await f.pg.query('INSERT INTO factory_users(telegram_user_id) VALUES ($1)', [900 + i]);
+      await f.make(900 + i, `XV-TEN${i}00000`, 700 + i);
+    }
+    const rows = await f.db`SELECT id FROM factory_edit_requests ORDER BY created_at`;
+    for (const row of rows) {
+      await f.pg.query(`INSERT INTO factory_request_messages(request_id, direction, source_key, body_text, delivery_status)
+        VALUES ($1,'agent',$2,'رد','pending')`, [String(row.id), `agent:${String(row.id)}`]);
+    }
+    const started = Date.now();
+    const result = await processRequestBridge(f.db, { repo: 'owner/repo', token: 'test-token' });
+    const elapsed = Date.now() - started;
+    assert.equal(result.delivered, 10);
+    assert.equal(sends.length, 10);
+    assert.ok(elapsed < 200, `ten sends took ${elapsed}ms, so they were not serialized`);
+  } finally { globalThis.fetch = original; await f.pg.close(); }
+});
+
 test('the owner answer posts to the issue once and never twice', async () => {
   const f = await fixture();
   const posts = [];

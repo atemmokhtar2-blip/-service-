@@ -24,7 +24,22 @@ type Fetcher = typeof fetch;
 export const AGENT_REPLY_MARKER = "xelvor-agent-reply";
 export const USER_MESSAGE_MARKER = "xelvor-user-message";
 export const MAX_REPLY_TEXT = 2000;
-export const MAX_POLLED_REQUESTS = 5;
+export const MAX_POLLED_REQUESTS = 25;
+// One drain must not make ten customers queue behind each other. Everything that
+// talks to GitHub or Telegram runs a few at a time instead of one after another.
+export const BRIDGE_CONCURRENCY = 6;
+
+async function mapWithConcurrency<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  const width = Math.max(1, Math.min(limit, items.length));
+  let next = 0;
+  const workers = Array.from({ length: width }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      await fn(items[index]);
+    }
+  });
+  await Promise.all(workers);
+}
 export const MAX_ATTEMPTS = 5;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -83,7 +98,7 @@ export async function ensureRequestBridgeSchema(db: Query): Promise<void> {
       source_key TEXT NOT NULL UNIQUE,
       issue_comment_id BIGINT,
       body_text TEXT NOT NULL,
-      delivery_status TEXT NOT NULL CHECK (delivery_status IN ('pending','sent','failed','skipped')),
+      delivery_status TEXT NOT NULL CHECK (delivery_status IN ('pending','sending','sent','failed','skipped')),
       attempts INTEGER NOT NULL DEFAULT 0,
       last_error TEXT,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -92,6 +107,17 @@ export async function ensureRequestBridgeSchema(db: Query): Promise<void> {
     )
   `;
   await db`CREATE INDEX IF NOT EXISTS factory_request_messages_request_idx ON factory_request_messages(request_id, created_at)`;
+  // An existing database was created before 'sending' existed, and a claimed
+  // row needs it. Widening the check is idempotent and safe to run every time.
+  // Two drains can run this at once, so losing the race to add the constraint
+  // is not an error: the constraint exists either way, which is the point.
+  try {
+    await db`ALTER TABLE factory_request_messages DROP CONSTRAINT IF EXISTS factory_request_messages_delivery_status_check`;
+    await db`ALTER TABLE factory_request_messages ADD CONSTRAINT factory_request_messages_delivery_status_check CHECK (delivery_status IN ('pending','sending','sent','failed','skipped'))`;
+  } catch (error) {
+    const code = (error as { code?: string })?.code;
+    if (code !== "42710") throw error;
+  }
   await db`CREATE INDEX IF NOT EXISTS factory_request_messages_status_idx ON factory_request_messages(direction, delivery_status)`;
 }
 
@@ -129,42 +155,57 @@ export async function recordAgentReply(
   return rows.length > 0;
 }
 
-async function deliverPending(db: Query, limit = 10): Promise<{ delivered: number; failed: number }> {
+async function deliverPending(db: Query, limit = 50): Promise<{ delivered: number; failed: number }> {
   // The reply goes out from the FACTORY bot, in the customer's own private
   // chat with it: that is the conversation they started the request in, and
   // the only chat the factory is certain about. The managed bot is not used
   // for this at all.
-  const pending = await db`
-    SELECT m.id, m.body_text, m.attempts, r.owner_telegram_id
-    FROM factory_request_messages m
-    JOIN factory_edit_requests r ON r.id=m.request_id
-    WHERE m.direction='agent' AND m.delivery_status='pending' AND m.attempts < ${MAX_ATTEMPTS}
-    ORDER BY m.created_at ASC
-    LIMIT ${limit}
+  //
+  // Each row is claimed before it is sent. Two drains can overlap now that a
+  // comment, the schedule and an agent can all ask for one, and the claim is
+  // what stops the same reply going out twice. A row left in 'sending' by a
+  // crashed run is reclaimable after five minutes, so nothing is stuck forever.
+  const claimed = await db`
+    UPDATE factory_request_messages m
+    SET delivery_status='sending', attempts=m.attempts+1, updated_at=NOW()
+    WHERE m.id IN (
+      SELECT m2.id
+      FROM factory_request_messages m2
+      WHERE m2.direction='agent'
+        AND m2.attempts < ${MAX_ATTEMPTS}
+        AND (
+          m2.delivery_status='pending'
+          OR (m2.delivery_status='sending' AND m2.updated_at < NOW() - INTERVAL '5 minutes')
+        )
+      ORDER BY m2.created_at ASC
+      LIMIT ${limit}
+    )
+    RETURNING m.id, m.body_text, m.attempts,
+      (SELECT r.owner_telegram_id FROM factory_edit_requests r WHERE r.id=m.request_id) AS owner_telegram_id
   `;
   let delivered = 0;
   let failed = 0;
-  for (const row of pending) {
+  const factoryBotToken = (process.env.FACTORY_BOT_TOKEN ?? "").trim();
+  await mapWithConcurrency(claimed, BRIDGE_CONCURRENCY, async (row: any) => {
     const messageId = Number(row.id);
-    const attempts = Number(row.attempts) + 1;
+    const attempts = Number(row.attempts);
     // The owner id IS the private chat id with the factory bot, recorded when
     // the request was created. Nothing is guessed and nothing is decrypted.
     const chatId = Number(row.owner_telegram_id);
     if (!Number.isSafeInteger(chatId) || chatId <= 0) {
-      await db`UPDATE factory_request_messages SET delivery_status='skipped', attempts=${attempts}, last_error='no_owner_chat', updated_at=NOW() WHERE id=${messageId}`;
+      await db`UPDATE factory_request_messages SET delivery_status='skipped', last_error='no_owner_chat', updated_at=NOW() WHERE id=${messageId}`;
       console.warn("factory_request_reply_skipped", { messageId, reason: "no_owner_chat" });
-      continue;
+      return;
     }
-    const factoryBotToken = (process.env.FACTORY_BOT_TOKEN ?? "").trim();
     if (!factoryBotToken) {
-      await db`UPDATE factory_request_messages SET delivery_status='failed', attempts=${attempts}, last_error='factory_bot_token_missing', updated_at=NOW() WHERE id=${messageId}`;
+      await db`UPDATE factory_request_messages SET delivery_status='failed', last_error='factory_bot_token_missing', updated_at=NOW() WHERE id=${messageId}`;
       console.error("factory_request_reply_delivery_failed", { messageId, attempts, code: "factory_bot_token_missing" });
       failed++;
-      continue;
+      return;
     }
     try {
       await sendMessage(factoryBotToken, chatId, escapeHtml(String(row.body_text)));
-      await db`UPDATE factory_request_messages SET delivery_status='sent', attempts=${attempts}, sent_at=NOW(), last_error=NULL, updated_at=NOW() WHERE id=${messageId}`;
+      await db`UPDATE factory_request_messages SET delivery_status='sent', sent_at=NOW(), last_error=NULL, updated_at=NOW() WHERE id=${messageId}`;
       delivered++;
     } catch (error) {
       // The reason has to be in the log, or a failed delivery is a mystery.
@@ -183,11 +224,11 @@ async function deliverPending(db: Query, limit = 10): Promise<{ delivered: numbe
       const permanent = code === "token_decrypt_failed" || code === "encryption_key_missing"
         || code === "telegram_sendMessage_failed_400" || code === "telegram_sendMessage_failed_403";
       const status = permanent || attempts >= MAX_ATTEMPTS ? "failed" : "pending";
-      await db`UPDATE factory_request_messages SET delivery_status=${status}, attempts=${attempts}, last_error=${code}, updated_at=NOW() WHERE id=${messageId}`;
+      await db`UPDATE factory_request_messages SET delivery_status=${status}, last_error=${code}, updated_at=NOW() WHERE id=${messageId}`;
       console.error("factory_request_reply_delivery_failed", { messageId, attempts, code, detail, errorType: error instanceof Error ? error.name : "unknown" });
       failed++;
     }
-  }
+  });
   return { delivered, failed };
 }
 
@@ -209,9 +250,9 @@ export async function processRequestBridge(
     LIMIT ${MAX_POLLED_REQUESTS}
   `;
   let recorded = 0;
-  for (const row of open) {
+  await mapWithConcurrency(open, BRIDGE_CONCURRENCY, async (row: any) => {
     const issueNumber = Number(row.issue_number);
-    if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) continue;
+    if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) return;
     const since = row.reply_cursor_at ? new Date(String(row.reply_cursor_at)).toISOString() : new Date(String(row.created_at)).toISOString();
     const params = new URLSearchParams({ since, per_page: "30", sort: "created", direction: "asc" });
     let comments: any[] = [];
@@ -220,7 +261,7 @@ export async function processRequestBridge(
       comments = Array.isArray(result) ? result : [];
     } catch (error) {
       console.error("factory_request_bridge_poll_failed", { issueNumber, errorType: error instanceof Error ? error.name : "unknown" });
-      continue;
+      return;
     }
     let newest = "";
     for (const comment of comments) {
@@ -233,22 +274,30 @@ export async function processRequestBridge(
     if (newest) {
       await db`UPDATE factory_edit_requests SET reply_cursor_at=${newest}::timestamptz, updated_at=NOW() WHERE id=${String(row.request_id)}::uuid`;
     }
-  }
+  });
   const delivery = await deliverPending(db);
   return { polled: open.length, recorded, delivered: delivery.delivered, failed: delivery.failed };
 }
 
-export async function processRequestBridgeSafely(db: Query, fetcher: Fetcher = fetch): Promise<void> {
+export async function processRequestBridgeSafely(
+  db: Query,
+  fetcher: Fetcher = fetch,
+): Promise<{ polled: number; recorded: number; delivered: number; failed: number }> {
+  const empty = { polled: 0, recorded: 0, delivered: 0, failed: 0 };
   try {
     const { githubEditConfigFromEnv } = await import("./github-edit-intake.js");
     const config = githubEditConfigFromEnv();
-    if (!config) return;
+    if (!config) return empty;
     const result = await processRequestBridge(db, { repo: config.repo, token: config.token }, fetcher);
     if (result.recorded || result.delivered || result.failed) {
       console.warn("factory_request_bridge_processed", result);
     }
+    // Returned so the caller can report the counts. A drain that says what it
+    // did is measurable; one that answers only "ok" is not.
+    return result;
   } catch (error) {
     console.error("factory_request_bridge_failed", { errorType: error instanceof Error ? error.name : "unknown" });
+    return empty;
   }
 }
 

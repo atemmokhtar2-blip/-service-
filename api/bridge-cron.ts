@@ -34,10 +34,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     // The issue outbox first: a request whose issue was not created yet has
     // nowhere for a reply to be written.
     await processGitHubEditOutboxSafely(sql, 10_000);
-    await processRequestBridgeSafely(sql);
+    const drain = await processRequestBridgeSafely(sql);
     res.statusCode = 200;
     res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify({ ok: true }));
+    res.end(JSON.stringify({ ok: true, ...drain }));
   } catch (error) {
     console.error("factory_bridge_cron_failed", { errorType: error instanceof Error ? error.name : "unknown" });
     res.statusCode = 500; res.end(JSON.stringify({ error: "temporary_failure" }));
