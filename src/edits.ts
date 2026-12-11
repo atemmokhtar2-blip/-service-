@@ -223,7 +223,9 @@ export async function confirmEditRequest(user: TelegramUser, chatId: number, mes
     if (status?.has_open_request) {
       notice = "لديك بالفعل طلب تعديل مفتوح لهذه النسخة. انتظر إغلاقه قبل إرسال طلب آخر.";
     } else if (status && Number(status.free_credits) === 0 && Number(status.paid_edit_credits) === 0) {
-      notice = `استهلكت الطلبين المجانيين المتاحين لك. يتجدد رصيدك بعد ${formatTimeUntil(status.resets_at)}. يمكنك إرسال طلب جديد بعد التجديد أو استخدام رصيد مدفوع.`;
+      // No purchase path is implied until the owner settles one: the notice
+      // says the balance is finished and when it renews, nothing more.
+      notice = `استهلكت الطلبين المجانيين المتاحين لك. يتجدد رصيدك بعد ${formatTimeUntil(status.resets_at)}.`;
     }
     await sendMessage(token(), chatId, notice);
     if (messageId) await showManagedInstance(user, chatId, String(draft.template_key), messageId);
