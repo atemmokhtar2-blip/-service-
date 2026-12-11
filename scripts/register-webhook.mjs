@@ -44,4 +44,9 @@ for (let attempt = 1; attempt <= 2; attempt++) {
     if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 2000));
   }
 }
-throw lastError instanceof Error ? lastError : new Error("Telegram setWebhook failed");
+// Telegram being unreachable must never block a deploy: the app is already
+// built and the webhook can be repaired afterwards through the admin bot
+// action endpoint. One line, so it is visible which deploys skipped it.
+const reason = lastError instanceof Error ? (lastError.code ?? lastError.message) : String(lastError);
+process.stderr.write(`webhook_skipped: factory Telegram webhook was not registered (${reason}); repair with the admin bot action endpoint, action setWebhook.\n`);
+process.exit(0);
