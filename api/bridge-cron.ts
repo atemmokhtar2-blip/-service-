@@ -3,6 +3,7 @@ import { sql } from "../src/db.js";
 import { processRequestBridgeSafely } from "../src/request-bridge.js";
 import { processGitHubEditOutboxSafely } from "../src/github-edit-intake.js";
 import { verifyGitHubActionsToken } from "../src/oidc.js";
+import { matchesDrainToken } from "../src/drain-auth.js";
 
 // Scheduled drain for the reply bridge. The bridge used to run only inside the
 // Telegram webhook pass, which meant a reply the agent wrote while the factory
@@ -14,15 +15,18 @@ import { verifyGitHubActionsToken } from "../src/oidc.js";
 // same reply twice. It fails closed without CRON_SECRET.
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   if (req.method !== "GET" && req.method !== "POST") { res.statusCode = 405; res.end("Method Not Allowed"); return; }
-  // Two ways in, and no shared secret has to be copied anywhere for the
-  // scheduled one: the cron secret when a platform cron calls it, or a GitHub
-  // Actions OIDC token whose signature and repository claim both check out.
+  // Three ways in, and none of them needs a secret copied between systems for
+  // the scheduled one: the cron secret when a platform cron calls it, a GitHub
+  // Actions OIDC token whose signature and repository claim both check out, or
+  // the drain token an agent holds in its vault so it can drain the bridge the
+  // moment it writes a reply instead of waiting on a runner queue.
   const secret = process.env.CRON_SECRET;
   const supplied = String(req.headers["authorization"] ?? "");
   const bearer = supplied.startsWith("Bearer ") ? supplied.slice(7) : "";
   const cronOk = Boolean(secret) && supplied === `Bearer ${secret}`;
-  const actionsOk = !cronOk && await verifyGitHubActionsToken(bearer);
-  if (!cronOk && !actionsOk) {
+  const drainOk = !cronOk && matchesDrainToken(bearer, process.env.BRIDGE_DRAIN_TOKEN);
+  const actionsOk = !cronOk && !drainOk && await verifyGitHubActionsToken(bearer);
+  if (!cronOk && !drainOk && !actionsOk) {
     res.statusCode = 401; res.end(JSON.stringify({ error: "unauthorized" }));
     return;
   }
