@@ -15,18 +15,36 @@ import { createPublicKey, verify as cryptoVerify } from "node:crypto";
 export const GITHUB_OIDC_ISSUER = "https://token.actions.githubusercontent.com";
 export const GITHUB_OIDC_JWKS_URL = `${GITHUB_OIDC_ISSUER}/.well-known/jwks`;
 export const BRIDGE_OIDC_AUDIENCE = "factory-bridge";
-// The repository whose workflows may drain the bridge. Overridable, but the
-// factory's own repo is the answer unless someone says otherwise.
-export const DEFAULT_BRIDGE_REPOSITORY = "atemmokhtar2-blip/-service-";
+// The repositories whose workflows may drain the bridge. The factory's own repo
+// keeps the clock, and the requests repo fires the moment a reply comment
+// lands there, which is the fast path. Overridable, but this list is the answer
+// unless someone says otherwise.
+export const DEFAULT_BRIDGE_REPOSITORIES = [
+  "atemmokhtar2-blip/-service-",
+  "atemmokhtar2-blip/Aat-EDIT-REQUESTS",
+];
+export const DEFAULT_BRIDGE_REPOSITORY = DEFAULT_BRIDGE_REPOSITORIES[0];
 export const JWKS_TTL_MS = 10 * 60_000;
 
 type Jwk = { kid?: string; kty?: string; n?: string; e?: string; alg?: string };
 export type OidcOptions = {
   jwks?: () => Promise<Jwk[]>;
   audience?: string;
+  /** One repository, kept for callers that pin a single one. */
   repository?: string;
+  /** The repositories allowed to drain the bridge. */
+  repositories?: string[];
   now?: () => number;
 };
+
+// A comma-separated BRIDGE_OIDC_REPOSITORY wins over the built-in list, so an
+// operator can narrow or widen it without a code change.
+function allowedRepositories(options: OidcOptions): string[] {
+  if (options.repositories?.length) return options.repositories.map((value) => String(value).trim()).filter(Boolean);
+  if (options.repository) return [String(options.repository).trim()].filter(Boolean);
+  const fromEnv = String(process.env.BRIDGE_OIDC_REPOSITORY ?? "").split(",").map((value) => value.trim()).filter(Boolean);
+  return fromEnv.length ? fromEnv : DEFAULT_BRIDGE_REPOSITORIES;
+}
 
 let cachedKeys: { at: number; keys: Jwk[] } | null = null;
 
@@ -65,8 +83,9 @@ export async function verifyGitHubActionsToken(token: unknown, options: OidcOpti
   if (payload.iss !== GITHUB_OIDC_ISSUER) return false;
   const expectedAudience = options.audience ?? BRIDGE_OIDC_AUDIENCE;
   if (payload.aud !== expectedAudience) return false;
-  const expectedRepository = options.repository ?? process.env.BRIDGE_OIDC_REPOSITORY ?? DEFAULT_BRIDGE_REPOSITORY;
-  if (!expectedRepository || payload.repository !== expectedRepository) return false;
+  const allowed = allowedRepositories(options);
+  if (!allowed.length) return false;
+  if (typeof payload.repository !== "string" || !allowed.includes(payload.repository)) return false;
   const nowSeconds = Math.floor((options.now ? options.now() : Date.now()) / 1000);
   if (!Number.isFinite(Number(payload.exp)) || Number(payload.exp) <= nowSeconds) return false;
   let keys: Jwk[];

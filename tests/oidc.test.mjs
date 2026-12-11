@@ -27,6 +27,14 @@ test('a token signed by GitHub for this repository passes', async () => {
   assert.equal(await verifyGitHubActionsToken(makeToken(), { jwks }), true);
 });
 
+test('the requests repo may drain the bridge too, and nothing else may', async () => {
+  assert.equal(await verifyGitHubActionsToken(makeToken({ repository: 'atemmokhtar2-blip/Aat-EDIT-REQUESTS' }), { jwks }), true);
+  assert.equal(await verifyGitHubActionsToken(makeToken({ repository: 'atemmokhtar2-blip/-service-' }), { jwks }), true);
+  assert.equal(await verifyGitHubActionsToken(makeToken({ repository: 'atemmokhtar2-blip/Aat-EDIT-REQUESTS-fork' }), { jwks }), false);
+  // A pinned single repository still refuses the other one.
+  assert.equal(await verifyGitHubActionsToken(makeToken({ repository: 'atemmokhtar2-blip/Aat-EDIT-REQUESTS' }), { jwks, repository: 'atemmokhtar2-blip/-service-' }), false);
+});
+
 test('a token for another repository, audience, issuer or time is refused', async () => {
   assert.equal(await verifyGitHubActionsToken(makeToken({ repository: 'someone/else' }), { jwks }), false);
   assert.equal(await verifyGitHubActionsToken(makeToken({ aud: 'something-else' }), { jwks }), false);
