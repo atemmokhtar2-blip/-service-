@@ -74,7 +74,11 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       const started = Date.now();
       try {
         const response = await fetch(target, { method: "GET", signal: AbortSignal.timeout(Math.min(readiness?.timeoutMs ?? 5000, 8000)) });
-        health[templateKey] = { url: origin, status: response.status, ms: Date.now() - started, ok: response.ok };
+        // "Answers" is the question, not "the root path exists": a template that
+        // serves nothing at / still answers 404, and calling that down would be a
+        // wrong answer to "why is my bot not running". A 5xx or no response at
+        // all is the deployment being unwell.
+        health[templateKey] = { url: origin, status: response.status, ms: Date.now() - started, ok: response.status < 500 };
       } catch (error) {
         const cause = (error as { cause?: { code?: string } })?.cause;
         health[templateKey] = { url: origin, status: null, ms: Date.now() - started, ok: false, error: cause?.code ?? (error instanceof Error ? error.name : "fetch_failed") };

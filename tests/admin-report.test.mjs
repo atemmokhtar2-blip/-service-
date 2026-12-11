@@ -28,6 +28,12 @@ test('the report answers which copies exist, in what state, and when last touche
   assert.equal(report.url, 'https://marayti.example');
 });
 
+test('a 404 at the root still counts as the deployment answering', () => {
+  const [report] = buildInstanceReport([row], { marayti: { url: 'https://marayti.example', status: 404, ms: 90, ok: true } });
+  assert.equal(report.health.status, 404);
+  assert.equal(report.health.ok, true, 'it answered, so the app is up');
+});
+
 test('a copy whose app does not answer says so instead of looking healthy', () => {
   const [report] = buildInstanceReport([row], { marayti: { url: 'https://marayti.example', status: null, ms: 5000, ok: false, error: 'ENETUNREACH' } });
   assert.equal(report.health.ok, false);
