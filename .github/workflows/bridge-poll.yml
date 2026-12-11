@@ -1,9 +1,13 @@
 name: Reply bridge poll
 
 # Delivery must not depend on the factory bot receiving a message. GitHub's
-# scheduler is the clock here: every 5 minutes it asks the factory to drain the
+# scheduler is the clock: every 5 minutes it asks the factory to drain the
 # bridge. The drain is idempotent (one row per comment id, one per message id),
 # so an extra or overlapping run can never send the same reply twice.
+#
+# No shared secret is stored for this. The job mints a short-lived GitHub OIDC
+# token for the factory-bridge audience, and the factory verifies its signature
+# against GitHub's published keys plus the repository claim.
 on:
   schedule:
     - cron: "*/5 * * * *"
@@ -11,6 +15,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
   poll:
@@ -18,13 +23,12 @@ jobs:
     steps:
       - name: Ask the factory to drain the reply bridge
         env:
-          BRIDGE_POLL_URL: ${{ secrets.BRIDGE_POLL_URL }}
-          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          BRIDGE_POLL_URL: ${{ vars.BRIDGE_POLL_URL || 'https://bot-factory-gamma.vercel.app/api/bridge-cron' }}
         run: |
-          if [ -z "$BRIDGE_POLL_URL" ] || [ -z "$CRON_SECRET" ]; then
-            echo "BRIDGE_POLL_URL and CRON_SECRET repository secrets are not set; skipping this tick."
-            exit 0
-          fi
-          status=$(curl -s -o /tmp/out -w '%{http_code}' -H "Authorization: Bearer $CRON_SECRET" "$BRIDGE_POLL_URL")
+          set -euo pipefail
+          token=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=factory-bridge" | python3 -c 'import sys,json;print(json.load(sys.stdin)["value"])')
+          if [ -z "$token" ]; then echo "no OIDC token issued"; exit 1; fi
+          status=$(curl -s -o /tmp/out -w '%{http_code}' -H "Authorization: Bearer $token" "$BRIDGE_POLL_URL")
           echo "status=$status body=$(head -c 200 /tmp/out)"
           if [ "$status" != "200" ]; then exit 1; fi
