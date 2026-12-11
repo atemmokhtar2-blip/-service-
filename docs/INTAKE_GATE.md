@@ -73,10 +73,16 @@ warning is logged (`factory_intake_message_rejected`).
 | setting | values | default |
 | --- | --- | --- |
 | `INTAKE_GATE_ENABLED` (env) | `true` / `false` | on |
-| `INTAKE_REPLY_MODE` (env) | `auto` / `review` | `auto` |
+| `INTAKE_REPLY_MODE` (env) | `auto` / `review` | `review` |
 | `intake_reply` (per-instance switch) | `auto` / `review` | unset |
 
-Resolution: instance switch, then `INTAKE_REPLY_MODE`, then `auto`. In `auto`
+Resolution: instance switch, then `INTAKE_REPLY_MODE`, then `review`.
+
+**The default is `review`, on purpose.** A fixed-shape generated reply is not
+the reply this system should give a customer: a keyword read is not a brain,
+and the real reply is written by the agent in the issue. Until that bridge is
+live, the draft is stored and shown to the owner and nothing reaches a customer
+on its own. In `auto`
 the reply goes to the customer immediately. In `review` it is stored as `held`
 and the admin's Telegram message for the request carries the draft with
 **إرسال رسالة التوضيح للعميل** / **تجاهلها** buttons; only an id in

@@ -241,7 +241,7 @@ test('auto mode sends the clarification once and records what it read', async ()
     const requestId = await f.request('محتاجه اضيف ميزه بنجوم للبوت بتاعي');
     const sent = [];
     const send = async (chatId, text) => { sent.push({ chatId, text }); };
-    const first = await runIntakeGate({ db: f.db, send, env: {} }, { requestId, instanceId: f.instanceId, chatId: 555, row: row('محتاجه اضيف ميزه بنجوم للبوت بتاعي') });
+    const first = await runIntakeGate({ db: f.db, send, env: { INTAKE_REPLY_MODE: 'auto' } }, { requestId, instanceId: f.instanceId, chatId: 555, row: row('محتاجه اضيف ميزه بنجوم للبوت بتاعي') });
     assert.equal(first.ran, true);
     assert.equal(first.mode, 'auto');
     assert.equal(first.delivered, true);
@@ -254,7 +254,7 @@ test('auto mode sends the clarification once and records what it read', async ()
     assert.equal(stored.clarification, first.clarification);
 
     // A webhook retry reaches the same request: never a second message.
-    const second = await runIntakeGate({ db: f.db, send, env: {} }, { requestId, instanceId: f.instanceId, chatId: 555, row: row('محتاجه اضيف ميزه بنجوم للبوت بتاعي') });
+    const second = await runIntakeGate({ db: f.db, send, env: { INTAKE_REPLY_MODE: 'auto' } }, { requestId, instanceId: f.instanceId, chatId: 555, row: row('محتاجه اضيف ميزه بنجوم للبوت بتاعي') });
     assert.equal(sent.length, 1);
     assert.equal(second.delivered, true);
     const rows = await f.db`SELECT count(*) AS n FROM factory_intake_reads`;
@@ -283,12 +283,13 @@ test('review mode holds the message and sends nothing', async () => {
   } finally { await f.pg.close(); }
 });
 
-test('the reply mode resolves switch, then environment, then auto', async () => {
+test('the reply mode resolves switch, then environment, and defaults to review', async () => {
   const f = await fixture();
   try {
-    assert.equal(await resolveIntakeReplyMode(f.db, f.instanceId, {}), 'auto');
-    assert.equal(await resolveIntakeReplyMode(f.db, f.instanceId, { INTAKE_REPLY_MODE: 'review' }), 'review');
-    assert.equal(await resolveIntakeReplyMode(f.db, f.instanceId, { INTAKE_REPLY_MODE: 'nonsense' }), 'auto');
+    // A generated reply never leaves on its own unless someone says so.
+    assert.equal(await resolveIntakeReplyMode(f.db, f.instanceId, {}), 'review');
+    assert.equal(await resolveIntakeReplyMode(f.db, f.instanceId, { INTAKE_REPLY_MODE: 'auto' }), 'auto');
+    assert.equal(await resolveIntakeReplyMode(f.db, f.instanceId, { INTAKE_REPLY_MODE: 'nonsense' }), 'review');
     await f.pg.query(
       `INSERT INTO factory_instance_switches(instance_id, switch_key, switch_value) VALUES ($1, 'intake_reply', 'auto')`,
       [f.instanceId],
@@ -297,12 +298,29 @@ test('the reply mode resolves switch, then environment, then auto', async () => 
   } finally { await f.pg.close(); }
 });
 
+test('by default the draft is held and the customer is not messaged', async () => {
+  const f = await fixture();
+  try {
+    const requestId = await f.request(CLEAR_WELCOME);
+    const sent = [];
+    const result = await runIntakeGate(
+      { db: f.db, send: async (chatId, text) => { sent.push(text); }, env: {} },
+      { requestId, instanceId: f.instanceId, chatId: 555, row: row(CLEAR_WELCOME) },
+    );
+    assert.equal(result.ran, true);
+    assert.equal(result.mode, 'review');
+    assert.equal(result.delivered, false);
+    assert.equal(result.deliveryStatus, 'held');
+    assert.equal(sent.length, 0);
+  } finally { await f.pg.close(); }
+});
+
 test('a failed send is recorded and never throws', async () => {
   const f = await fixture();
   try {
     const requestId = await f.request(CLEAR_WELCOME);
     const result = await runIntakeGate(
-      { db: f.db, send: async () => { throw new Error('telegram_sendMessage_failed_500'); }, env: {} },
+      { db: f.db, send: async () => { throw new Error('telegram_sendMessage_failed_500'); }, env: { INTAKE_REPLY_MODE: 'auto' } },
       { requestId, instanceId: f.instanceId, chatId: 555, row: row(CLEAR_WELCOME) },
     );
     assert.equal(result.delivered, false);

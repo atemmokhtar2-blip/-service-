@@ -535,8 +535,13 @@ function normalizeMode(value: unknown): IntakeReplyMode | null {
 }
 
 // Which way the clarification message travels. The instance switch
-// `intake_reply` wins, then the factory default in INTAKE_REPLY_MODE, then
-// auto: the answer given on Dec 11, 2026 was "send it to them right away".
+// `intake_reply` wins, then the factory default in INTAKE_REPLY_MODE.
+//
+// The default is `review`, not `auto`. A fixed-shape generated reply is not
+// the reply this system should give a customer: the owner said plainly that a
+// keyword read is not the brain, and the real reply is written by the agent in
+// the issue. Until that bridge exists, nothing here reaches a customer on its
+// own; the draft is stored and shown to the owner, who decides.
 export async function resolveIntakeReplyMode(
   db: Query,
   instanceId: string,
@@ -554,7 +559,7 @@ export async function resolveIntakeReplyMode(
       console.error("factory_intake_reply_mode_read_failed", { errorType: error instanceof Error ? error.name : "unknown" });
     }
   }
-  return normalizeMode(env.INTAKE_REPLY_MODE) ?? "auto";
+  return normalizeMode(env.INTAKE_REPLY_MODE) ?? "review";
 }
 
 // --------------------------------------------------------------- orchestration
