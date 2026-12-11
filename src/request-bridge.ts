@@ -436,13 +436,8 @@ export async function openRequestFromMessage(
 // conversation already took, and never for an owner who already has a copy:
 // one inbound message gets one reply, and no flow the owner did not start
 // swallows their text.
-export function shouldPromptCreateBot(state: {
-  tookIt: boolean;
-  hasAwaitingToken: boolean;
-  ownsInstance: boolean;
-}): boolean {
+export function shouldPromptCreateBot(state: { tookIt: boolean; ownsInstance: boolean }): boolean {
   if (state.tookIt) return false;
-  if (state.hasAwaitingToken) return false;
   return !state.ownsInstance;
 }
 

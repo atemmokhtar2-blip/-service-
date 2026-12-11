@@ -53,35 +53,10 @@ export default async function handler(req: IncomingMessage & { body?: TelegramUp
           const { requireMembership } = await import("../src/factory.js");
           if (await requireMembership(user, chatId)) await captureEditText(user, chatId, update.message.text);
         } else {
-          // The owner answering on an open request: that text belongs on the
-          // request in the issue, and the reply comes back in this same chat.
-          // Only when that instance has the request_replies switch on; it never
-          // consumes the message, so the flow below is untouched.
-          const tookIt = await handleOwnerConversation(sql, {
-            ownerTelegramId: user.id,
-            text: update.message.text,
-            sourceMessageId: String(update.message.message_id),
-            // The switch is an opt-out now, not an opt-in: an owner's message is
-            // conversation by default, and only an explicit "off" keeps it out.
-            instanceSwitchOff: async (instanceId: string) => {
-              const rows = await sql`SELECT switch_value FROM factory_instance_switches WHERE instance_id=${instanceId}::uuid AND switch_key='request_replies' LIMIT 1`;
-              if (!rows.length) return false;
-              const value = String(rows[0].switch_value).trim().toLowerCase();
-              return value === "off" || value === "false" || value === "0" || value === "no";
-            },
-          });
-          // The conversation took the message: the reply comes from the agent
-          // on the request, and nothing else answers it. A message is never
-          // swallowed by the create-bot flow unless the owner is actually in it.
-          const pending = tookIt
-            ? []
-            : await sql`SELECT template_key FROM factory_pending_actions WHERE telegram_user_id=${user.id} AND action='awaiting_token' LIMIT 1`;
-          const ownsInstance = tookIt || pending.length
-            ? false
-            : (await sql`SELECT 1 FROM factory_instances WHERE owner_telegram_id=${user.id} LIMIT 1`).length > 0;
-          if (shouldPromptCreateBot({ tookIt, hasAwaitingToken: pending.length > 0, ownsInstance })) {
-            await sendMessage(token, chatId, "اختار القالب الأول من القائمة، وبعدها ابعت توكن البوت.");
-          } else if (pending.length) {
+          // A message that answers a bot prompt belongs to that flow: someone
+          // part-way through creating a copy is typing a token, not talking.
+          const pending = await sql`SELECT template_key FROM factory_pending_actions WHERE telegram_user_id=${user.id} AND action='awaiting_token' LIMIT 1`;
+          if (pending.length) {
             try {
               await deleteMessage(token, chatId, update.message.message_id);
             } catch {
@@ -96,6 +71,29 @@ export default async function handler(req: IncomingMessage & { body?: TelegramUp
             const saved = await sql`SELECT menu_message_id FROM factory_users WHERE telegram_user_id=${user.id} LIMIT 1`;
             const instance = await sql`SELECT id FROM factory_instances WHERE owner_telegram_id=${user.id} AND template_key=${templateKey} LIMIT 1`;
             if (instance.length) await showManagedInstance(user, chatId, templateKey, saved[0]?.menu_message_id ? Number(saved[0].menu_message_id) : undefined);
+          } else {
+            // Anything else is conversation. The owner's text belongs on their
+            // open request in the issue, and the reply comes back in this same
+            // chat, once. The create-bot flow never takes it.
+            const tookIt = await handleOwnerConversation(sql, {
+              ownerTelegramId: user.id,
+              text: update.message.text,
+              sourceMessageId: String(update.message.message_id),
+              // The switch is an opt-out now, not an opt-in: an owner's message
+              // is conversation by default, and only an explicit "off" keeps it out.
+              instanceSwitchOff: async (instanceId: string) => {
+                const rows = await sql`SELECT switch_value FROM factory_instance_switches WHERE instance_id=${instanceId}::uuid AND switch_key='request_replies' LIMIT 1`;
+                if (!rows.length) return false;
+                const value = String(rows[0].switch_value).trim().toLowerCase();
+                return value === "off" || value === "false" || value === "0" || value === "no";
+              },
+            });
+            const ownsInstance = tookIt
+              ? false
+              : (await sql`SELECT 1 FROM factory_instances WHERE owner_telegram_id=${user.id} LIMIT 1`).length > 0;
+            if (shouldPromptCreateBot({ tookIt, ownsInstance })) {
+              await sendMessage(token, chatId, "اختار القالب الأول من القائمة، وبعدها ابعت توكن البوت.");
+            }
           }
         }
       }
