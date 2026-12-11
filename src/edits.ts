@@ -3,7 +3,7 @@ import { sql } from "./db.js";
 import { consumeEditCredit, getEditCreditStatus, transitionEditRequest } from "./edit-credit-store.js";
 import { enqueueEditIntakeSafely } from "./edit-intake.js";
 import { markIssueSync } from "./github-edit-intake.js";
-import { DECISION_LABELS, ensureIntakeGateSchema, loadIntakeRead, markIntakeDelivery, runIntakeGateSafely, type IntakeGateResult } from "./intake-gate.js";
+import { DECISION_LABELS, ensureIntakeGateSchema, loadIntakeRead, markIntakeDelivery, runIntakeGateSafely, prepareDraftText, type IntakeGateResult } from "./intake-gate.js";
 import { ensureRequestBridgeSchema } from "./request-bridge.js";
 import { escapeHtml } from "./html.js";
 import { buildManagedInstanceText } from "./instance-screen.js";
@@ -162,7 +162,7 @@ export async function hasEditDraft(userId: number): Promise<boolean> {
 }
 
 export async function captureEditText(user: TelegramUser, chatId: number, text: string): Promise<void> {
-  const clean = text.trim();
+  const clean = prepareDraftText(text).text;
   if (clean.length < 20 || clean.length > 2000) {
     await sendMessage(token(), chatId, "اكتب وصفًا من 20 إلى 2000 حرف حتى نقدر نفهم التعديل بدقة.");
     return;

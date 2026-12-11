@@ -79,7 +79,27 @@ export type IntakeGateRow = {
 // the count is kept so the read shows what happened.
 const INVISIBLE = /[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff\u00ad]/g;
 
-export function sanitizeRequestText(raw: unknown): { text: string; truncated: boolean; invisibleCharsRemoved: number } {
+// A Telegram bot token is "digits:secret". It must never be stored in plain
+// text, written to an issue comment or echoed in a reply, and this is the one
+// function every stored or posted text passes through, so it is redacted here
+// rather than at each call site. The real value belongs only in the encrypted
+// instance record, which is written from the message itself, not from this text.
+export const REDACTED_BOT_TOKEN = "[bot token removed]";
+const BOT_TOKEN_SHAPE = /\b\d{6,12}:[A-Za-z0-9_-]{30,}\b/g;
+
+export function countBotTokens(raw: unknown): number {
+  const source = typeof raw === "string" ? raw : "";
+  return (source.match(BOT_TOKEN_SHAPE) ?? []).length;
+}
+
+// Draft text is stored and echoed back to the owner, so it takes the same road
+// as everything else: redacted before it is written or shown, not after.
+export function prepareDraftText(raw: string): { text: string; tokensRedacted: number } {
+  const sanitized = sanitizeRequestText(raw);
+  return { text: sanitized.text, tokensRedacted: sanitized.tokensRedacted };
+}
+
+export function sanitizeRequestText(raw: unknown): { text: string; truncated: boolean; invisibleCharsRemoved: number; tokensRedacted: number } {
   const source = typeof raw === "string" ? raw : "";
   const invisibleCharsRemoved = (source.match(INVISIBLE) ?? []).length;
   const withoutInvisible = source.replace(INVISIBLE, "");
@@ -90,8 +110,10 @@ export function sanitizeRequestText(raw: unknown): { text: string; truncated: bo
     .replace(/[ \t]{3,}/g, "  ")
     .replace(/\n{4,}/g, "\n\n\n")
     .trim();
-  const truncated = normalized.length > MAX_INTAKE_TEXT;
-  return { text: truncated ? normalized.slice(0, MAX_INTAKE_TEXT) : normalized, truncated, invisibleCharsRemoved };
+  const tokensRedacted = (normalized.match(BOT_TOKEN_SHAPE) ?? []).length;
+  const redacted = normalized.replace(BOT_TOKEN_SHAPE, REDACTED_BOT_TOKEN);
+  const truncated = redacted.length > MAX_INTAKE_TEXT;
+  return { text: truncated ? redacted.slice(0, MAX_INTAKE_TEXT) : redacted, truncated, invisibleCharsRemoved, tokensRedacted };
 }
 
 // Matching runs on a folded copy: diacritics, tatweel and the different alef
@@ -133,6 +155,10 @@ const RISK_PATTERNS: Array<{ code: RiskCode; severity: RiskSeverity; patterns: R
     code: "secret_material",
     severity: "block",
     patterns: [
+      // The placeholder means a token was typed and removed before this text was
+      // ever stored, so the request is still a credential in a chat message and
+      // is still blocked. The real token is not here to match.
+      /\[bot token removed\]/i,
       /\b\d{8,10}:[a-z0-9_-]{30,}\b/i,
       /\bsk-[a-z0-9]{16,}\b/i,
       /\bghp_[a-z0-9]{20,}\b/i,
