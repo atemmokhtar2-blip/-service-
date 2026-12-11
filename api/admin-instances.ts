@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { sql } from "../src/db.js";
 import { verifyServiceSignature } from "../src/security.js";
+import { matchesDrainToken } from "../src/drain-auth.js";
 import { buildInstanceReport, isAdminOwner, templateOrigin, type AdminInstanceRow, type InstanceHealth } from "../src/admin-report.js";
 import { getTemplateDefinition } from "../src/engines/template_registry.js";
 
@@ -21,7 +22,14 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     const value = req.headers[name];
     return Array.isArray(value) ? String(value[0] ?? "") : String(value ?? "");
   };
-  if (!verifyServiceSignature(header("x-factory-timestamp"), header("x-factory-signature"), "GET", path, "")) {
+  // Two ways in, and neither one needs a secret copied by hand into a chat. A
+  // service signs the request; an agent holds a read token in its vault, the
+  // same kind of credential as the drain token, compared in constant time.
+  const supplied = header("authorization");
+  const bearer = supplied.startsWith("Bearer ") ? supplied.slice(7) : "";
+  const tokenOk = matchesDrainToken(bearer, process.env.ADMIN_READ_TOKEN);
+  const signedOk = !tokenOk && verifyServiceSignature(header("x-factory-timestamp"), header("x-factory-signature"), "GET", path, "");
+  if (!tokenOk && !signedOk) {
     res.statusCode = 401; res.end(JSON.stringify({ error: "unauthorized" })); return;
   }
   const ownerParam = String(url.searchParams.get("owner") ?? "").trim();
