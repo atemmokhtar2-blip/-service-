@@ -44,6 +44,12 @@ CREATE TABLE IF NOT EXISTS factory_pending_actions (
 );
 
 -- Template keys are validated against the application registry, not a fixed SQL list.
+-- A failed copy must not block the owner from trying again: only copies that
+-- are not failed count as "already has this template".
+ALTER TABLE factory_instances DROP CONSTRAINT IF EXISTS factory_instances_owner_telegram_id_template_key_key;
+CREATE UNIQUE INDEX IF NOT EXISTS factory_instances_owner_template_live
+  ON factory_instances(owner_telegram_id, template_key) WHERE status <> 'failed';
+
 ALTER TABLE factory_instances DROP CONSTRAINT IF EXISTS factory_instances_template_key_check;
 ALTER TABLE factory_pending_actions DROP CONSTRAINT IF EXISTS factory_pending_actions_template_key_check;
 

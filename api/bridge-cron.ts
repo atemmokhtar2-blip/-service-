@@ -4,6 +4,7 @@ import { processRequestBridgeSafely } from "../src/request-bridge.js";
 import { processGitHubEditOutboxSafely } from "../src/github-edit-intake.js";
 import { verifyGitHubActionsToken } from "../src/oidc.js";
 import { matchesDrainToken } from "../src/drain-auth.js";
+import { reconcileProvisioning } from "../src/factory.js";
 
 // Scheduled drain for the reply bridge. The bridge used to run only inside the
 // Telegram webhook pass, which meant a reply the agent wrote while the factory
@@ -34,10 +35,14 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     // The issue outbox first: a request whose issue was not created yet has
     // nowhere for a reply to be written.
     await processGitHubEditOutboxSafely(sql, 10_000);
+    // A copy that never finished provisioning is the factory's failure to
+    // notice, not a state to sit in: the clock refreshes what it can and closes
+    // what cannot finish, with a reason.
+    const provisioning = await reconcileProvisioning();
     const drain = await processRequestBridgeSafely(sql);
     res.statusCode = 200;
     res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify({ ok: true, ...drain }));
+    res.end(JSON.stringify({ ok: true, ...drain, provisioning }));
   } catch (error) {
     console.error("factory_bridge_cron_failed", { errorType: error instanceof Error ? error.name : "unknown" });
     res.statusCode = 500; res.end(JSON.stringify({ error: "temporary_failure" }));

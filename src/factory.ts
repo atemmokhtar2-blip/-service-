@@ -180,7 +180,7 @@ export async function submitToken(user: TelegramUser, chatId: number, rawToken: 
     const inserted = await sql`
       INSERT INTO factory_instances(id, owner_telegram_id, template_key, status, request_id, bot_id, bot_username, encrypted_token)
       VALUES (${instanceId}, ${user.id}, ${template}, 'provisioning', ${requestId}, ${identity.id}, ${identity.username ?? null}, ${encrypted})
-      ON CONFLICT(owner_telegram_id, template_key) DO NOTHING
+      ON CONFLICT (owner_telegram_id, template_key) WHERE status <> 'failed' DO NOTHING
       RETURNING id
     `;
     if (!inserted.length) {
@@ -298,6 +298,15 @@ async function provisionTemplate(
 
   const result = contract.value;
   console.info(JSON.stringify({ event: "factory_source_provision_accepted", request_id: payload.requestId, template, host: endpoint.host, path, http_status: response.status, source_status: result.status, duration_ms: Date.now() - startedAt }));
+  // A template with no status endpoint has nothing to ask later, so an answer
+  // that is not active can never resolve itself by waiting: it is a failure now,
+  // with the reason recorded, instead of a copy that sits in provisioning for
+  // ever and never serves anyone.
+  if (result.status !== "active" && definition.readiness?.kind === "provision-only") {
+    console.error(JSON.stringify({ event: "factory_source_not_active", request_id: payload.requestId, template, source_status: result.status }));
+    await sql`UPDATE factory_instances SET status='failed', safe_error_code='SOURCE_NOT_ACTIVE', source_instance_id=${result.instanceId}, updated_at=NOW() WHERE request_id=${payload.requestId}`;
+    return;
+  }
   const state = result.status === "active" ? "active" : "provisioning";
   await sql`UPDATE factory_instances SET status=${state}, source_instance_id=${result.instanceId}, bot_id=${result.botId}, bot_username=${result.botUsername ?? null}, safe_error_code=NULL, updated_at=NOW() WHERE request_id=${payload.requestId}`;
 }
@@ -376,6 +385,41 @@ async function refreshDownloadStatus(requestId: string): Promise<void> {
   } catch {
     // Status refresh is best-effort; the durable source record remains authoritative.
   }
+}
+
+// How long a copy may sit in provisioning before the factory calls it failed.
+export const PROVISIONING_DEADLINE_MINUTES = 30;
+
+// The clock that was missing. A copy was asked once, and if the source answered
+// anything other than active nothing ever asked again: the row sat in
+// provisioning with no error and no update, which is exactly what happened to
+// his download copy since 18 November. This refreshes what can be refreshed
+// first, so a copy the source has since activated becomes active, and only then
+// fails what is still not active past the deadline, with a reason.
+export async function reconcileProvisioning(): Promise<{ checked: number; refreshed: number; failed: number }> {
+  const rows = await sql`
+    SELECT request_id, template_key, created_at, updated_at
+    FROM factory_instances WHERE status='provisioning'
+  `;
+  let refreshed = 0;
+  let failed = 0;
+  for (const row of rows) {
+    const requestId = String(row.request_id);
+    if (String(row.template_key) === "download") {
+      await refreshDownloadStatus(requestId);
+      refreshed += 1;
+    }
+    const current = await sql`SELECT status, created_at FROM factory_instances WHERE request_id=${requestId} LIMIT 1`;
+    if (!current.length || String(current[0].status) !== "provisioning") continue;
+    const started = new Date(String(current[0].created_at)).getTime();
+    if (!Number.isFinite(started)) continue;
+    const minutes = (Date.now() - started) / 60_000;
+    if (minutes < PROVISIONING_DEADLINE_MINUTES) continue;
+    await sql`UPDATE factory_instances SET status='failed', safe_error_code='PROVISIONING_TIMEOUT', updated_at=NOW() WHERE request_id=${requestId}`;
+    console.warn(JSON.stringify({ event: "factory_provisioning_timed_out", request_id: requestId, template: String(row.template_key), minutes: Math.round(minutes) }));
+    failed += 1;
+  }
+  return { checked: rows.length, refreshed, failed };
 }
 
 export async function showInstance(user: TelegramUser, chatId: number, template: string, messageId?: number): Promise<void> {

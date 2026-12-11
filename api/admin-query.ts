@@ -80,8 +80,11 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
                m.created_at, m.sent_at, left(m.body_text, 300) AS body_text
         FROM factory_request_messages m
         JOIN factory_edit_requests r ON r.id = m.request_id
+        JOIN factory_instances i ON i.id = r.instance_id
         WHERE (${ownerFilter}::bigint IS NULL OR r.owner_telegram_id = ${ownerFilter}::bigint)
-          AND (${publicCode || null}::text IS NULL OR r.public_code = ${publicCode || null}::text)
+          AND (${publicCode || null}::text IS NULL
+               OR r.public_code = ${publicCode || null}::text
+               OR i.public_code = ${publicCode || null}::text)
           AND (${since}::timestamptz IS NULL OR m.created_at >= ${since}::timestamptz)
         ORDER BY m.created_at DESC LIMIT ${limit}
       `;
