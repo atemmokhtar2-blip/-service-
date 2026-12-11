@@ -432,6 +432,20 @@ export async function openRequestFromMessage(
 // One entry point for the factory bot's private text messages: continue the
 // owner's open request, or open one. Returns true when the message was taken as
 // conversation, false when it is ordinary bot traffic and the caller continues.
+// The create-bot hint is the last resort. It never fires on a message the
+// conversation already took, and never for an owner who already has a copy:
+// one inbound message gets one reply, and no flow the owner did not start
+// swallows their text.
+export function shouldPromptCreateBot(state: {
+  tookIt: boolean;
+  hasAwaitingToken: boolean;
+  ownsInstance: boolean;
+}): boolean {
+  if (state.tookIt) return false;
+  if (state.hasAwaitingToken) return false;
+  return !state.ownsInstance;
+}
+
 export async function handleOwnerConversation(
   db: Query,
   input: { ownerTelegramId: number; text: string; sourceMessageId: string; instanceSwitchOff?: (instanceId: string) => Promise<boolean> },

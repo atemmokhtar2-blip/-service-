@@ -17,6 +17,7 @@ const {
   parseAgentReply,
   parseUserMessage,
   processRequestBridge,
+  shouldPromptCreateBot,
   recordAgentReply,
   userMessageMarker,
 } = await import(compiled('request-bridge.js'));
@@ -247,6 +248,35 @@ test('a message from an owner with no open request opens one on their active cop
     assert.equal(rows[0].payment_source, 'free');
     assert.equal(await openRequestFromMessage(f.db, { ownerTelegramId: 1, text: 'ومحتاج حاجة تانية' }), null);
   } finally { globalThis.fetch = original; await f.pg.close(); }
+});
+
+test('a plain hello from an owner with an open request is conversation, not the create-bot flow', async () => {
+  const f = await fixture();
+  const posts = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    posts.push(String(url));
+    return new Response(JSON.stringify({ id: 6002 }), { status: 201 });
+  };
+  try {
+    // The fixture's copy already has an open, mirrored request.
+    await f.make(1, 'XV-AAAA1111', 501);
+    // His exact case: he typed a plain hello at 13:30 and got the create-bot
+    // flow twice. It must reach the bridge once and be answered once.
+    assert.equal(await handleOwnerConversation(f.db, { ownerTelegramId: 1, text: 'اهلا', sourceMessageId: 'hello-1' }), true);
+    assert.equal(posts.length, 1);
+    assert.ok(posts[0].includes('/comments'));
+    assert.equal(shouldPromptCreateBot({ tookIt: true, hasAwaitingToken: false, ownsInstance: true }), false);
+    const count = await f.db`SELECT count(*)::int AS n FROM factory_edit_requests WHERE owner_telegram_id=1`;
+    assert.equal(Number(count[0].n), 1);
+  } finally { globalThis.fetch = original; await f.pg.close(); }
+});
+
+test('the create-bot hint fires only for someone with no copy at all', () => {
+  assert.equal(shouldPromptCreateBot({ tookIt: false, hasAwaitingToken: false, ownsInstance: true }), false);
+  assert.equal(shouldPromptCreateBot({ tookIt: false, hasAwaitingToken: true, ownsInstance: false }), false);
+  assert.equal(shouldPromptCreateBot({ tookIt: false, hasAwaitingToken: false, ownsInstance: false }), true);
+  assert.equal(shouldPromptCreateBot({ tookIt: true, hasAwaitingToken: true, ownsInstance: false }), false);
 });
 
 test('the conversation entry point opens a request or continues the open one', async () => {

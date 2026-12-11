@@ -121,13 +121,6 @@ export async function showManagedInstance(user: TelegramUser, chatId: number, te
   const code = await ensurePublicCode(String(row.id), user.id);
   const switches = await listInstanceSwitches(sql, String(row.id));
   const activeSwitches = Object.entries(switches).filter(([, value]) => switchIsOn(value)).map(([key]) => key);
-  const creditRows = await getEditCreditStatus(sql, user.id, String(row.id));
-  const credits = creditRows[0] ?? { free_credits: 2, paid_edit_credits: row.paid_edit_credits ?? 0, resets_at: null };
-  const free = Number(credits.free_credits);
-  const paid = Number(credits.paid_edit_credits ?? 0);
-  const resetLabel = credits.resets_at
-    ? `يتجدد الرصيد بعد ${formatTimeUntil(credits.resets_at)}`
-    : "تبدأ دورة الـ24 ساعة عند إرسال أول طلب جديد.";
   const status = String(row.status);
   const statusLabel = status === "active" ? "نشطة" : status === "provisioning" ? "قيد التجهيز" : status === "failed" ? "تعذر تشغيلها" : status;
   const heading = status === "active" ? "تم إنشاء نسختك بنجاح" : status === "failed" ? "تعذر إكمال إنشاء نسختك" : "نسختك قيد التجهيز";
@@ -136,14 +129,10 @@ export async function showManagedInstance(user: TelegramUser, chatId: number, te
     botLabel: String(row.bot_username ? "@" + row.bot_username : "نسختك"),
     code,
     statusLabel,
-    free,
-    paid,
-    resetLabel,
     activeSwitches,
   });
   const keyboard: InlineButton[][] = [
     [{ text: "⚙️ تعديل على نسختك", callback_data: `edit_start:${row.id}`, style: "success" }],
-    [{ text: "شراء تعديلات إضافية", callback_data: `edit_buy:${row.id}` }],
     [{ text: "🗑 حذف البوت من المصنع", callback_data: `delete_bot:${templateKey}`, style: "danger" }],
     [{ text: "العودة إلى بوتاتي", callback_data: "my_bots" }],
   ];

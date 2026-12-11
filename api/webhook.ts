@@ -2,10 +2,10 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { ensureSchema, markUpdateDone, markUpdateFailed, recordUpdate, sql } from "../src/db.js";
 import { answerCallback, deleteMessage, sendMessage } from "../src/telegram.js";
 import { confirmDeleteBot, deleteBotFromFactory, retryProvision, showInstance, showMyBots, showTemplate, showTemplates, start, submitToken } from "../src/factory.js";
-import { cancelEditRequest, captureEditText, confirmEditRequest, ensureEditSchema, handleAdminEditAction, handleIntakeAdminAction, hasEditDraft, showEditPurchaseInfo, showManagedInstance, startEditRequest, grantPaidCredits, setInstanceSwitchFromAdmin } from "../src/edits.js";
+import { cancelEditRequest, captureEditText, confirmEditRequest, ensureEditSchema, handleAdminEditAction, handleIntakeAdminAction, hasEditDraft, showManagedInstance, startEditRequest, grantPaidCredits, setInstanceSwitchFromAdmin } from "../src/edits.js";
 import { processEditIntakeOutboxSafely } from "../src/edit-intake.js";
 import { processGitHubEditOutboxSafely } from "../src/github-edit-intake.js";
-import { handleOwnerConversation, processRequestBridgeSafely } from "../src/request-bridge.js";
+import { handleOwnerConversation, processRequestBridgeSafely, shouldPromptCreateBot } from "../src/request-bridge.js";
 
 export const config = { api: { bodyParser: { sizeLimit: "1mb" } } };
 
@@ -57,7 +57,7 @@ export default async function handler(req: IncomingMessage & { body?: TelegramUp
           // request in the issue, and the reply comes back in this same chat.
           // Only when that instance has the request_replies switch on; it never
           // consumes the message, so the flow below is untouched.
-          await handleOwnerConversation(sql, {
+          const tookIt = await handleOwnerConversation(sql, {
             ownerTelegramId: user.id,
             text: update.message.text,
             sourceMessageId: String(update.message.message_id),
@@ -70,10 +70,18 @@ export default async function handler(req: IncomingMessage & { body?: TelegramUp
               return value === "off" || value === "false" || value === "0" || value === "no";
             },
           });
-          const pending = await sql`SELECT template_key FROM factory_pending_actions WHERE telegram_user_id=${user.id} AND action='awaiting_token' LIMIT 1`;
-          if (!pending.length) {
+          // The conversation took the message: the reply comes from the agent
+          // on the request, and nothing else answers it. A message is never
+          // swallowed by the create-bot flow unless the owner is actually in it.
+          const pending = tookIt
+            ? []
+            : await sql`SELECT template_key FROM factory_pending_actions WHERE telegram_user_id=${user.id} AND action='awaiting_token' LIMIT 1`;
+          const ownsInstance = tookIt || pending.length
+            ? false
+            : (await sql`SELECT 1 FROM factory_instances WHERE owner_telegram_id=${user.id} LIMIT 1`).length > 0;
+          if (shouldPromptCreateBot({ tookIt, hasAwaitingToken: pending.length > 0, ownsInstance })) {
             await sendMessage(token, chatId, "اختار القالب الأول من القائمة، وبعدها ابعت توكن البوت.");
-          } else {
+          } else if (pending.length) {
             try {
               await deleteMessage(token, chatId, update.message.message_id);
             } catch {
@@ -120,10 +128,6 @@ export default async function handler(req: IncomingMessage & { body?: TelegramUp
           if (await requireMembership(q.from, chatId, q.message?.message_id)) await confirmEditRequest(q.from, chatId, q.message?.message_id);
         }
         else if (q.data === "edit_cancel") await cancelEditRequest(q.from, chatId);
-        else if (q.data?.startsWith("edit_buy:")) {
-          const { requireMembership } = await import("../src/factory.js");
-          if (await requireMembership(q.from, chatId, q.message?.message_id)) await showEditPurchaseInfo(q.from, chatId, q.data.slice(9));
-        }
         else if (q.data?.startsWith("edit_admin:")) {
           const parts = q.data.split(":");
           if (parts.length === 3) await handleAdminEditAction(q.from, chatId, parts[1], parts[2]);

@@ -225,21 +225,20 @@ test('a failed version read leaves the request intact and records nothing', asyn
   assert.equal(rows[0].template_commit, null);
 });
 
-test('the instance screen is byte-identical when no switch is on', async () => {
+test('the instance screen shows no balance and no purchase path', async () => {
   const { buildManagedInstanceText } = await import(compiled('instance-screen.js'));
   const view = {
     heading: 'تم إنشاء نسختك بنجاح',
     botLabel: '@test_bot',
     code: 'XV-AAAAAAAA',
     statusLabel: 'نشطة',
-    free: 2,
-    paid: 0,
-    resetLabel: 'تبدأ دورة الـ24 ساعة عند إرسال أول طلب جديد.',
     activeSwitches: [],
   };
-  // Verbatim the text the screen produced before per-instance switches.
-  const legacy = `<b>تم إنشاء نسختك بنجاح</b>\n\n<b>@test_bot</b>\n<code>XV-AAAAAAAA</code>\n\nالحالة: <b>نشطة</b>\n\n<b>إدارة نسختك</b>\nرصيد التعديل المجاني اليومي: <b>2/2</b>\nتبدأ دورة الـ24 ساعة عند إرسال أول طلب جديد.\nرصيد التعديلات المدفوعة: <b>0</b>\n\nالرصيد المجاني موحّد لكل نسخك، ولا ينتقل المتبقي منه للدورة التالية.`;
-  assert.equal(buildManagedInstanceText(view), legacy);
-  const withSwitch = buildManagedInstanceText({ ...view, activeSwitches: ['audio_quality_high'] });
-  assert.equal(withSwitch, `${legacy}\n\n<b>تعديلات مفعّلة على نسختك</b>\n<code>audio_quality_high</code>`);
+  // Requests are free: the screen says what the copy is and how to talk about
+  // it, and never a balance, a reset clock or anything to buy.
+  const base = `<b>تم إنشاء نسختك بنجاح</b>\n\n<b>@test_bot</b>\n<code>XV-AAAAAAAA</code>\n\nالحالة: <b>نشطة</b>\n\n<b>إدارة نسختك</b>\nابعت رسالتك هنا وهترد عليك في نفس الشات.`;
+  assert.equal(buildManagedInstanceText(view), base);
+  assert.doesNotMatch(buildManagedInstanceText(view), /رصيد|شراء|تعديلات إضافية/);
+  assert.equal(buildManagedInstanceText({ ...view, activeSwitches: ['audio_quality_high'] }),
+    `${base}\n\n<b>تعديلات مفعّلة على نسختك</b>\n<code>audio_quality_high</code>`);
 });
