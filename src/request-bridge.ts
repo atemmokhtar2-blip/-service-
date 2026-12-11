@@ -234,18 +234,26 @@ export async function processRequestBridgeSafely(db: Query, fetcher: Fetcher = f
 export async function appendUserMessage(
   db: Query,
   config: BridgeConfig | null,
-  input: { instanceId: string; text: string; sourceMessageId: string },
+  input: { instanceId?: string; provisioningRequestId?: string; text: string; sourceMessageId: string },
   fetcher: Fetcher = fetch,
 ): Promise<{ appended: boolean; reason?: string }> {
   if (!config) return { appended: false, reason: "bridge_disabled" };
-  if (!UUID_PATTERN.test(input.instanceId)) return { appended: false, reason: "invalid_instance" };
+  // A managed bot knows the provisioning request id it was created with, not
+  // the factory's instance id, so both are accepted and both resolve to
+  // exactly one instance.
+  let instanceId = String(input.instanceId ?? "");
+  if (!UUID_PATTERN.test(instanceId) && input.provisioningRequestId) {
+    const { resolveInstanceByRequestId } = await import("./instance-switches.js");
+    instanceId = (await resolveInstanceByRequestId(db, String(input.provisioningRequestId))) ?? "";
+  }
+  if (!UUID_PATTERN.test(instanceId)) return { appended: false, reason: "invalid_instance" };
   const clean = sanitizeRequestText(input.text).text.slice(0, MAX_REPLY_TEXT);
   if (!clean) return { appended: false, reason: "empty" };
   const rows = await db`
     SELECT r.id AS request_id, o.issue_number
     FROM factory_edit_requests r
     JOIN factory_github_edit_outbox o ON o.request_id=r.id AND o.issue_number IS NOT NULL
-    WHERE r.instance_id=${input.instanceId}::uuid AND r.status IN ('pending','in_progress')
+    WHERE r.instance_id=${instanceId}::uuid AND r.status IN ('pending','in_progress')
     ORDER BY r.created_at DESC
     LIMIT 1
   `;

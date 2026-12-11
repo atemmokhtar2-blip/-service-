@@ -34,6 +34,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   try {
     const result = await appendUserMessage(sql, githubEditConfigFromEnv(), {
       instanceId: String(payload.instance_id ?? ""),
+      provisioningRequestId: String(payload.request_id ?? ""),
       text: typeof payload.text === "string" ? payload.text : "",
       sourceMessageId: String(payload.message_id ?? ""),
     });
