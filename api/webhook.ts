@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { ensureSchema, markUpdateDone, markUpdateFailed, recordUpdate, sql } from "../src/db.js";
 import { answerCallback, deleteMessage, sendMessage } from "../src/telegram.js";
 import { confirmDeleteBot, deleteBotFromFactory, retryProvision, showInstance, showMyBots, showTemplate, showTemplates, start, submitToken } from "../src/factory.js";
-import { cancelEditRequest, captureEditText, confirmEditRequest, ensureEditSchema, handleAdminEditAction, handleIntakeAdminAction, hasEditDraft, showManagedInstance, startEditRequest, grantPaidCredits, setInstanceSwitchFromAdmin } from "../src/edits.js";
+import { cancelEditRequest, captureEditText, confirmEditRequest, ensureEditSchema, handleAdminEditAction, handleIntakeAdminAction, hasEditDraft, showManagedInstance, grantPaidCredits, setInstanceSwitchFromAdmin } from "../src/edits.js";
 import { processEditIntakeOutboxSafely } from "../src/edit-intake.js";
 import { processGitHubEditOutboxSafely } from "../src/github-edit-intake.js";
 import { handleOwnerConversation, processRequestBridgeSafely, shouldPromptCreateBot } from "../src/request-bridge.js";
@@ -118,8 +118,10 @@ export default async function handler(req: IncomingMessage & { body?: TelegramUp
           await showManagedInstance(q.from, chatId, key, q.message?.message_id);
         }
         else if (q.data?.startsWith("edit_start:")) {
-          const { requireMembership } = await import("../src/factory.js");
-          if (await requireMembership(q.from, chatId, q.message?.message_id)) await startEditRequest(q.from, chatId, q.data.slice(11));
+          // The old button still exists in chats from before the conversation
+          // became the way in. It answers and opens nothing: there is one path
+          // now, and it is the message.
+          await sendMessage(token, chatId, "ابعت رسالتك هنا وأنا أظبطها.");
         }
         else if (q.data === "edit_confirm") {
           const { requireMembership } = await import("../src/factory.js");
