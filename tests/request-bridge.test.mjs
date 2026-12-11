@@ -140,6 +140,44 @@ test('an agent reply reaches the customer chat once, through the factory bot', a
   } finally { globalThis.fetch = original; await f.pg.close(); }
 });
 
+test('a drain with nothing new costs a 304 and still sends a pending row', async () => {
+  const f = await fixture();
+  const polls = [];
+  const sends = [];
+  const original = globalThis.fetch;
+  const version = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.includes('api.github.com')) {
+      polls.push(init.headers?.['if-none-match'] ?? null);
+      if (init.headers?.['if-none-match'] === `"etag-${version}"`) {
+        return new Response(null, { status: 304 });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json', etag: `"etag-${version}"` } });
+    }
+    sends.push(target);
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 11 } }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  try {
+    const a = await f.make(1, 'XV-AAAA1111', 501);
+    const config = { repo: 'owner/repo', token: 'test-token' };
+    const first = await processRequestBridge(f.db, config);
+    assert.equal(first.polled, 1);
+    assert.equal(polls.length, 1);
+    assert.equal(polls[0], null, 'the first read has nothing to compare against');
+    const stored = await f.db`SELECT comments_etag FROM factory_edit_requests WHERE id=${a.requestId}::uuid`;
+    assert.equal(stored[0].comments_etag, '"etag-0"');
+
+    await f.pg.query(`INSERT INTO factory_request_messages(request_id, direction, source_key, body_text, delivery_status)
+      VALUES ($1,'agent','agent:pending-1','رد','pending')`, [a.requestId]);
+    const second = await processRequestBridge(f.db, config);
+    assert.equal(polls[1], '"etag-0"', 'the second read is conditional');
+    assert.equal(second.recorded, 0);
+    assert.equal(second.delivered, 1, 'a pending row is sent whatever the comment page says');
+    assert.equal(sends.length, 1);
+  } finally { globalThis.fetch = original; await f.pg.close(); }
+});
+
 test('a send that dies on the network stays pending and the next drain sends it', async () => {
   const f = await fixture();
   const sends = [];

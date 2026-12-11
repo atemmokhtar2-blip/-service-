@@ -90,6 +90,10 @@ export function quoteCustomerText(value: string): string {
 export async function ensureRequestBridgeSchema(db: Query): Promise<void> {
   await db`ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS owner_chat_id BIGINT`;
   await db`ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS reply_cursor_at TIMESTAMPTZ`;
+  // The ETag of the last comment page we read. A drain that asks again with it
+  // gets a 304, which GitHub does not count against the rate limit, so a drain
+  // every thirty seconds costs almost nothing while nothing is happening.
+  await db`ALTER TABLE factory_edit_requests ADD COLUMN IF NOT EXISTS comments_etag TEXT`;
   await db`
     CREATE TABLE IF NOT EXISTS factory_request_messages (
       id BIGSERIAL PRIMARY KEY,
@@ -122,6 +126,33 @@ export async function ensureRequestBridgeSchema(db: Query): Promise<void> {
 }
 
 type BridgeConfig = { repo: string; token: string };
+
+// The comment page for one issue, with the ETag of the last read. A 304 means
+// nothing new is there, and GitHub does not charge a 304 against the rate
+// limit, which is what makes a frequent drain affordable.
+async function githubComments(
+  config: BridgeConfig,
+  issueNumber: number,
+  query: string,
+  etag: string,
+  fetcher: Fetcher,
+): Promise<{ notModified: boolean; etag: string; comments: any[] }> {
+  const headers: Record<string, string> = {
+    accept: "application/vnd.github+json",
+    authorization: `Bearer ${config.token}`,
+    "x-github-api-version": "2022-11-28",
+  };
+  if (etag) headers["if-none-match"] = etag;
+  const response = await fetcher(`https://api.github.com/repos/${config.repo}/issues/${issueNumber}/comments?${query}`, {
+    headers,
+    signal: AbortSignal.timeout(4_000),
+  });
+  if (response.status === 304) return { notModified: true, etag, comments: [] };
+  if (!response.ok) throw new Error(`request_bridge_http_${response.status}`);
+  const raw = await response.text();
+  const data = raw ? JSON.parse(raw) : null;
+  return { notModified: false, etag: response.headers.get("etag") ?? "", comments: Array.isArray(data) ? data : [] };
+}
 
 async function githubCall(config: BridgeConfig, path: string, init: RequestInit = {}, fetcher: Fetcher = fetch): Promise<any> {
   const response = await fetcher(`https://api.github.com${path}`, {
@@ -250,7 +281,7 @@ export async function processRequestBridge(
   if (!config) return { polled: 0, recorded: 0, delivered: 0, failed: 0 };
   await ensureRequestBridgeSchema(db);
   const open = await db`
-    SELECT r.id AS request_id, r.reply_cursor_at, r.created_at, o.issue_number
+    SELECT r.id AS request_id, r.reply_cursor_at, r.comments_etag, r.created_at, o.issue_number
     FROM factory_edit_requests r
     JOIN factory_github_edit_outbox o ON o.request_id=r.id AND o.issue_number IS NOT NULL
     WHERE r.status IN ('pending','in_progress')
@@ -264,9 +295,13 @@ export async function processRequestBridge(
     const since = row.reply_cursor_at ? new Date(String(row.reply_cursor_at)).toISOString() : new Date(String(row.created_at)).toISOString();
     const params = new URLSearchParams({ since, per_page: "30", sort: "created", direction: "asc" });
     let comments: any[] = [];
+    let etag = String(row.comments_etag ?? "");
     try {
-      const result = await githubCall(config, `/repos/${config.repo}/issues/${issueNumber}/comments?${params.toString()}`, {}, fetcher);
-      comments = Array.isArray(result) ? result : [];
+      const page = await githubComments(config, issueNumber, params.toString(), etag, fetcher);
+      // Nothing new since the last read: no work, and no rate-limit cost.
+      if (page.notModified) return;
+      comments = page.comments;
+      etag = page.etag;
     } catch (error) {
       console.error("factory_request_bridge_poll_failed", { issueNumber, errorType: error instanceof Error ? error.name : "unknown" });
       return;
@@ -280,7 +315,9 @@ export async function processRequestBridge(
       if (await recordAgentReply(db, { requestId: parsed.requestId, commentId: Number(comment.id), text: parsed.text })) recorded++;
     }
     if (newest) {
-      await db`UPDATE factory_edit_requests SET reply_cursor_at=${newest}::timestamptz, updated_at=NOW() WHERE id=${String(row.request_id)}::uuid`;
+      await db`UPDATE factory_edit_requests SET reply_cursor_at=${newest}::timestamptz, comments_etag=${etag || null}, updated_at=NOW() WHERE id=${String(row.request_id)}::uuid`;
+    } else if (etag && etag !== String(row.comments_etag ?? "")) {
+      await db`UPDATE factory_edit_requests SET comments_etag=${etag}, updated_at=NOW() WHERE id=${String(row.request_id)}::uuid`;
     }
   });
   const delivery = await deliverPending(db);
