@@ -56,7 +56,9 @@ export async function consumeEditCredit(db: Query, ownerId: number, requestId: s
         i.public_code, i.template_key, i.bot_username, i.paid_edit_credits,
         q.available_credits,
         q.active_window_started_at AS free_credit_window_started_at,
-        CASE WHEN q.available_credits > 0 THEN 'free' ELSE 'paid' END AS payment_source
+        -- Free for anyone: a request is never refused for lack of balance.
+        -- The allowance is bookkeeping, not a gate.
+        CASE WHEN q.available_credits > 0 OR i.paid_edit_credits <= 0 THEN 'free' ELSE 'paid' END AS payment_source
       FROM factory_edit_drafts d
       JOIN factory_instances i ON i.id=d.instance_id AND i.owner_telegram_id=d.telegram_user_id
       JOIN quota q ON q.owner_telegram_id=d.telegram_user_id
@@ -71,19 +73,18 @@ export async function consumeEditCredit(db: Query, ownerId: number, requestId: s
         d.request_text, 'pending', d.payment_source,
         CASE WHEN d.payment_source='free' THEN d.free_credit_window_started_at ELSE NULL END
       FROM draft d
-      WHERE (d.payment_source='free' OR d.paid_edit_credits > 0)
-        AND NOT EXISTS (
+      WHERE NOT EXISTS (
           SELECT 1 FROM factory_edit_requests r
           WHERE r.instance_id=d.instance_id AND r.status IN ('pending','in_progress')
         )
       RETURNING *
     ), debited_quota AS (
       UPDATE factory_user_edit_quotas q
-      SET free_credits=CASE
+      SET free_credits=GREATEST(0, CASE
           WHEN q.window_started_at IS NULL
             OR q.window_started_at <= NOW() - INTERVAL '24 hours' THEN 1
           ELSE q.free_credits-1
-        END,
+        END),
         window_started_at=CASE
           WHEN q.window_started_at IS NULL
             OR q.window_started_at <= NOW() - INTERVAL '24 hours' THEN NOW()
@@ -93,9 +94,6 @@ export async function consumeEditCredit(db: Query, ownerId: number, requestId: s
       FROM created c
       WHERE c.payment_source='free'
         AND q.owner_telegram_id=c.owner_telegram_id
-        AND (q.window_started_at IS NULL
-          OR q.window_started_at <= NOW() - INTERVAL '24 hours'
-          OR q.free_credits > 0)
       RETURNING q.owner_telegram_id
     ), debited_instance AS (
       UPDATE factory_instances i

@@ -11,6 +11,8 @@ const {
   agentReplyMarker,
   appendOwnerAnswer,
   appendUserMessage,
+  handleOwnerConversation,
+  openRequestFromMessage,
   ensureRequestBridgeSchema,
   parseAgentReply,
   parseUserMessage,
@@ -25,6 +27,12 @@ process.env.TOKEN_ENCRYPTION_KEY = 'a'.repeat(64);
 const BOT_TOKEN = '7654321098:AAF9xQzLmNoPqRsTuVwXyZaBcDeFgHiJkLm';
 // The reply goes out from the factory bot, in the owner's chat with it.
 process.env.FACTORY_BOT_TOKEN = BOT_TOKEN;
+// The issue mirror must be configured for the conversation entry point to have
+// somewhere to append a message.
+process.env.GITHUB_EDIT_REQUESTS_ENABLED = 'true';
+process.env.GITHUB_EDIT_REQUESTS_REPO = 'owner/repo';
+process.env.GITHUB_EDIT_REQUESTS_TOKEN = 'test-token';
+process.env.GITHUB_EDIT_REQUESTS_ACTIVATED_AFTER = '2026-12-01T00:00:00.000Z';
 
 function adapter(pg) {
   return async (strings, ...values) => {
@@ -220,5 +228,51 @@ test('an answer with no open request posts nothing anywhere', async () => {
     const result = await appendUserMessage(f.db, { repo: 'owner/repo', token: 't' }, { instanceId: a.instanceId, text: 'رد', sourceMessageId: 'tg-9' });
     assert.equal(result.appended, false);
     assert.equal(result.reason, 'no_open_request');
+  } finally { globalThis.fetch = original; await f.pg.close(); }
+});
+
+test('a message from an owner with no open request opens one on their active copy', async () => {
+  const f = await fixture();
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error('no network for opening a request'); };
+  try {
+    const a = await f.make(1, 'XV-AAAA1111', 501);
+    await f.pg.query(`UPDATE factory_edit_requests SET status='completed' WHERE id=$1`, [a.requestId]);
+    const opened = await openRequestFromMessage(f.db, { ownerTelegramId: 1, text: 'ليه نسختي مش شغالة؟' });
+    assert.ok(opened);
+    const rows = await f.db`SELECT instance_id, public_code, request_text, status, payment_source FROM factory_edit_requests WHERE id=${opened.requestId}::uuid`;
+    assert.equal(String(rows[0].instance_id), a.instanceId);
+    assert.equal(rows[0].public_code, 'XV-AAAA1111');
+    assert.equal(rows[0].status, 'pending');
+    assert.equal(rows[0].payment_source, 'free');
+    assert.equal(await openRequestFromMessage(f.db, { ownerTelegramId: 1, text: 'ومحتاج حاجة تانية' }), null);
+  } finally { globalThis.fetch = original; await f.pg.close(); }
+});
+
+test('the conversation entry point opens a request or continues the open one', async () => {
+  const f = await fixture();
+  const posts = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    posts.push(String(url));
+    return new Response(JSON.stringify({ id: 6001 }), { status: 201 });
+  };
+  try {
+    const a = await f.make(1, 'XV-AAAA1111', 501);
+    await f.pg.query(`UPDATE factory_edit_requests SET status='completed' WHERE id=$1`, [a.requestId]);
+    assert.equal(await handleOwnerConversation(f.db, { ownerTelegramId: 1, text: 'عايز أغير رسالة الترحيب', sourceMessageId: 'x1' }), true);
+    assert.equal(posts.length, 0);
+    // The outbox pass gives the new request its issue; until then a message has
+    // nowhere to be appended and is deliberately not posted anywhere.
+    const opened = await f.db`SELECT id FROM factory_edit_requests WHERE owner_telegram_id=1 AND status='pending' LIMIT 1`;
+    const openedId = String(opened[0].id);
+    assert.equal(await handleOwnerConversation(f.db, { ownerTelegramId: 1, text: 'وكمان أضيف زر', sourceMessageId: 'x0' }), false);
+    assert.equal(posts.length, 0);
+    await f.pg.query(`INSERT INTO factory_github_edit_outbox(request_id, status, issue_number) VALUES ($1,'sent',777)`, [openedId]);
+    assert.equal(await handleOwnerConversation(f.db, { ownerTelegramId: 1, text: 'وكمان أضيف زر', sourceMessageId: 'x2' }), true);
+    assert.equal(posts.length, 1);
+    assert.ok(posts[0].includes('/comments'));
+    assert.equal(await handleOwnerConversation(f.db, { ownerTelegramId: 1, text: 'رسالة تالتة', sourceMessageId: 'x3', instanceSwitchOff: async () => true }), false);
+    assert.equal(posts.length, 1);
   } finally { globalThis.fetch = original; await f.pg.close(); }
 });

@@ -13,6 +13,7 @@
 // A retried webhook, a repeated poll or a lost response all land on the same
 // row, so nothing is delivered twice.
 
+import { randomUUID } from "node:crypto";
 import { escapeHtml } from "./html.js";
 import { sanitizeRequestText } from "./intake-gate.js";
 import { sendMessage } from "./telegram.js";
@@ -383,6 +384,78 @@ export async function appendOwnerAnswerSafely(
     return result.appended;
   } catch (error) {
     console.error("factory_request_owner_answer_failed", { errorType: error instanceof Error ? error.name : "unknown" });
+    return false;
+  }
+}
+
+// The factory bot is a conversation, not a form: a message from an owner with
+// no open request opens one on their most recent active copy, so the agent has
+// somewhere to answer and the customer is never told to wait for a balance.
+// The instance, the public code and the template come from the factory record;
+// nothing in the text chooses them.
+export async function openRequestFromMessage(
+  db: Query,
+  input: { ownerTelegramId: number; text: string },
+): Promise<{ requestId: string } | null> {
+  const ownerId = Number(input.ownerTelegramId);
+  if (!Number.isSafeInteger(ownerId) || ownerId <= 0) return null;
+  const clean = sanitizeRequestText(input.text).text.slice(0, MAX_REPLY_TEXT);
+  if (!clean) return null;
+  const open = await db`
+    SELECT 1 FROM factory_edit_requests
+    WHERE owner_telegram_id=${ownerId} AND status IN ('pending','in_progress') LIMIT 1
+  `;
+  if (open.length) return null;
+  const instances = await db`
+    SELECT id, public_code, template_key
+    FROM factory_instances
+    WHERE owner_telegram_id=${ownerId} AND status='active'
+    ORDER BY updated_at DESC
+    LIMIT 1
+  `;
+  if (!instances.length) return null;
+  const instance = instances[0];
+  const requestId = randomUUID();
+  try {
+    await db`
+      INSERT INTO factory_edit_requests(id, instance_id, owner_telegram_id, public_code, request_text, status, payment_source)
+      VALUES (${requestId}::uuid, ${String(instance.id)}::uuid, ${ownerId}, ${String(instance.public_code)}, ${clean}, 'pending', 'free')
+    `;
+  } catch (error) {
+    console.error("factory_request_open_from_message_failed", { errorType: error instanceof Error ? error.name : "unknown" });
+    return null;
+  }
+  console.info("factory_request_opened_from_message", { requestId, ownerId });
+  return { requestId };
+}
+
+// One entry point for the factory bot's private text messages: continue the
+// owner's open request, or open one. Returns true when the message was taken as
+// conversation, false when it is ordinary bot traffic and the caller continues.
+export async function handleOwnerConversation(
+  db: Query,
+  input: { ownerTelegramId: number; text: string; sourceMessageId: string; instanceSwitchOff?: (instanceId: string) => Promise<boolean> },
+  fetcher: Fetcher = fetch,
+): Promise<boolean> {
+  try {
+    const { githubEditConfigFromEnv } = await import("./github-edit-intake.js");
+    const config = githubEditConfigFromEnv();
+    const open = await db`
+      SELECT r.id AS request_id, r.instance_id
+      FROM factory_edit_requests r
+      WHERE r.owner_telegram_id=${Number(input.ownerTelegramId)} AND r.status IN ('pending','in_progress')
+      ORDER BY r.created_at DESC LIMIT 1
+    `;
+    if (!open.length) {
+      const created = await openRequestFromMessage(db, input);
+      return Boolean(created);
+    }
+    if (!config) return false;
+    if (input.instanceSwitchOff && await input.instanceSwitchOff(String(open[0].instance_id))) return false;
+    const result = await appendOwnerAnswer(db, { repo: config.repo, token: config.token }, input, fetcher);
+    return result.appended;
+  } catch (error) {
+    console.error("factory_request_owner_conversation_failed", { errorType: error instanceof Error ? error.name : "unknown" });
     return false;
   }
 }

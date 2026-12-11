@@ -30,7 +30,7 @@ async function fixture() {
   return {pg,ids,db,draft,quota,paid,count};
 }
 
-test('each user gets two free requests shared across all their instances', async () => {
+test('requests are free and never refused once the allowance is spent', async () => {
   const f = await fixture();
   try {
     const first = randomUUID();
@@ -44,10 +44,16 @@ test('each user gets two free requests shared across all their instances', async
     assert.equal((await f.quota()).free_credits,0);
     await transitionEditRequest(f.db,99,'completed',second);
 
+    // The allowance is bookkeeping, not a gate: a third request still opens,
+    // still records the consumption, and never asks for a balance.
     await f.draft(f.ids[0]);
-    assert.equal((await consumeEditCredit(f.db,1,randomUUID())).length,0);
+    const third = await consumeEditCredit(f.db,1,randomUUID());
+    assert.equal(third.length,1);
+    assert.equal(third[0].payment_source,'free');
     assert.equal((await f.quota()).free_credits,0);
-    assert.equal(await f.count('factory_edit_requests'),2);
+    assert.equal(await f.count('factory_edit_requests'),3);
+    const ledger = await f.pg.query("SELECT source, delta FROM factory_edit_credit_ledger ORDER BY id");
+    assert.deepEqual(ledger.rows.map((row) => row.source), ['request_consumption','request_consumption','request_consumption']);
   } finally { await f.pg.close(); }
 });
 

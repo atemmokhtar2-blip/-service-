@@ -5,8 +5,7 @@ import { confirmDeleteBot, deleteBotFromFactory, retryProvision, showInstance, s
 import { cancelEditRequest, captureEditText, confirmEditRequest, ensureEditSchema, handleAdminEditAction, handleIntakeAdminAction, hasEditDraft, showEditPurchaseInfo, showManagedInstance, startEditRequest, grantPaidCredits, setInstanceSwitchFromAdmin } from "../src/edits.js";
 import { processEditIntakeOutboxSafely } from "../src/edit-intake.js";
 import { processGitHubEditOutboxSafely } from "../src/github-edit-intake.js";
-import { appendOwnerAnswerSafely, processRequestBridgeSafely } from "../src/request-bridge.js";
-import { switchIsOn } from "../src/instance-switches.js";
+import { handleOwnerConversation, processRequestBridgeSafely } from "../src/request-bridge.js";
 
 export const config = { api: { bodyParser: { sizeLimit: "1mb" } } };
 
@@ -58,13 +57,17 @@ export default async function handler(req: IncomingMessage & { body?: TelegramUp
           // request in the issue, and the reply comes back in this same chat.
           // Only when that instance has the request_replies switch on; it never
           // consumes the message, so the flow below is untouched.
-          await appendOwnerAnswerSafely(sql, {
+          await handleOwnerConversation(sql, {
             ownerTelegramId: user.id,
             text: update.message.text,
             sourceMessageId: String(update.message.message_id),
-            switchOn: async (instanceId: string) => {
+            // The switch is an opt-out now, not an opt-in: an owner's message is
+            // conversation by default, and only an explicit "off" keeps it out.
+            instanceSwitchOff: async (instanceId: string) => {
               const rows = await sql`SELECT switch_value FROM factory_instance_switches WHERE instance_id=${instanceId}::uuid AND switch_key='request_replies' LIMIT 1`;
-              return rows.length > 0 && switchIsOn(String(rows[0].switch_value));
+              if (!rows.length) return false;
+              const value = String(rows[0].switch_value).trim().toLowerCase();
+              return value === "off" || value === "false" || value === "0" || value === "no";
             },
           });
           const pending = await sql`SELECT template_key FROM factory_pending_actions WHERE telegram_user_id=${user.id} AND action='awaiting_token' LIMIT 1`;
