@@ -166,10 +166,24 @@ async function deliverPending(db: Query, limit = 10): Promise<{ delivered: numbe
       await db`UPDATE factory_request_messages SET delivery_status='sent', attempts=${attempts}, sent_at=NOW(), last_error=NULL, updated_at=NOW() WHERE id=${messageId}`;
       delivered++;
     } catch (error) {
-      const code = error instanceof Error && /^telegram_[a-zA-Z]+_failed_\d+/.test(error.message) ? error.message.slice(0, 60) : "send_failed";
-      const status = attempts >= MAX_ATTEMPTS ? "failed" : "pending";
+      // The reason has to be in the log, or a failed delivery is a mystery.
+      // Telegram's own description ("chat not found", "bot was blocked") is not
+      // a secret; a decryption failure is reported as exactly that.
+      const raw = error instanceof Error ? error.message : String(error);
+      const telegram = raw.match(/^telegram_([a-zA-Z]+)_failed_(\d+)(?::(.*))?$/);
+      const code = telegram
+        ? `telegram_${telegram[1]}_failed_${telegram[2]}`
+        : (raw.startsWith("invalid_encrypted_token") || /unable to authenticate|bad decrypt/i.test(raw)
+            ? "token_decrypt_failed"
+            : raw.startsWith("token_encryption_key_not_configured") ? "encryption_key_missing" : "send_failed");
+      const detail = (telegram?.[3] ?? raw).replace(/[\u0000-\u001f]/g, " ").slice(0, 90);
+      // A wrong token, a blocked bot or a chat that does not exist will never
+      // start working by itself: stop at once instead of retrying a dead send.
+      const permanent = code === "token_decrypt_failed" || code === "encryption_key_missing"
+        || code === "telegram_sendMessage_failed_400" || code === "telegram_sendMessage_failed_403";
+      const status = permanent || attempts >= MAX_ATTEMPTS ? "failed" : "pending";
       await db`UPDATE factory_request_messages SET delivery_status=${status}, attempts=${attempts}, last_error=${code}, updated_at=NOW() WHERE id=${messageId}`;
-      console.error("factory_request_reply_delivery_failed", { messageId, attempts, errorType: error instanceof Error ? error.name : "unknown" });
+      console.error("factory_request_reply_delivery_failed", { messageId, attempts, code, detail, errorType: error instanceof Error ? error.name : "unknown" });
       failed++;
     }
   }
