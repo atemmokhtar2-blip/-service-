@@ -255,6 +255,42 @@ export async function processRequestBridgeSafely(db: Query, fetcher: Fetcher = f
 // The reverse path: a customer's answer, forwarded by their own bot, becomes a
 // comment on the same request. Only the open request of that one instance is
 // ever addressed, and the same Telegram message can never post twice.
+// One owner, one active conversation. A thread belongs to the person, not to
+// the copy: both entry points (the factory bot's chat, and a copy's own bot
+// forwarding to /api/request-reply) resolve it here, so one person's messages
+// can never split across two requests. The instance stays a property of the
+// request, so anything that touches a specific copy still knows which one.
+export async function activeOwnerThread(
+  db: Query,
+  ownerTelegramId: number,
+): Promise<{ requestId: string; issueNumber: number; instanceId: string } | null> {
+  const ownerId = Number(ownerTelegramId);
+  if (!Number.isSafeInteger(ownerId) || ownerId <= 0) return null;
+  const rows = await db`
+    SELECT r.id AS request_id, o.issue_number, r.instance_id
+    FROM factory_edit_requests r
+    JOIN factory_github_edit_outbox o ON o.request_id=r.id AND o.issue_number IS NOT NULL
+    WHERE r.owner_telegram_id=${ownerId} AND r.status IN ('pending','in_progress')
+    ORDER BY r.created_at DESC
+    LIMIT 1
+  `;
+  if (!rows.length) return null;
+  return {
+    requestId: String(rows[0].request_id),
+    issueNumber: Number(rows[0].issue_number),
+    instanceId: String(rows[0].instance_id),
+  };
+}
+
+// Which owner a copy belongs to. A copy's own bot only knows its instance.
+export async function ownerOfInstance(db: Query, instanceId: string): Promise<number | null> {
+  if (!UUID_PATTERN.test(String(instanceId))) return null;
+  const rows = await db`SELECT owner_telegram_id FROM factory_instances WHERE id=${String(instanceId)}::uuid LIMIT 1`;
+  if (!rows.length) return null;
+  const ownerId = Number(rows[0].owner_telegram_id);
+  return Number.isSafeInteger(ownerId) && ownerId > 0 ? ownerId : null;
+}
+
 export async function appendUserMessage(
   db: Query,
   config: BridgeConfig | null,
@@ -273,17 +309,15 @@ export async function appendUserMessage(
   if (!UUID_PATTERN.test(instanceId)) return { appended: false, reason: "invalid_instance" };
   const clean = sanitizeRequestText(input.text).text.slice(0, MAX_REPLY_TEXT);
   if (!clean) return { appended: false, reason: "empty" };
-  const rows = await db`
-    SELECT r.id AS request_id, o.issue_number
-    FROM factory_edit_requests r
-    JOIN factory_github_edit_outbox o ON o.request_id=r.id AND o.issue_number IS NOT NULL
-    WHERE r.instance_id=${instanceId}::uuid AND r.status IN ('pending','in_progress')
-    ORDER BY r.created_at DESC
-    LIMIT 1
-  `;
-  if (!rows.length) return { appended: false, reason: "no_open_request" };
-  const requestId = String(rows[0].request_id);
-  const issueNumber = Number(rows[0].issue_number);
+  // Resolve the owner's single active thread, not the copy's own request: a
+  // person talking through one copy still continues the one conversation they
+  // have open, and their text can never land on someone else's request.
+  const ownerId = await ownerOfInstance(db, instanceId);
+  if (!ownerId) return { appended: false, reason: "unknown_owner" };
+  const thread = await activeOwnerThread(db, ownerId);
+  if (!thread) return { appended: false, reason: "no_open_request" };
+  const requestId = thread.requestId;
+  const issueNumber = thread.issueNumber;
   const sourceKey = `tg:${String(input.sourceMessageId).slice(0, 60)}`;
   const inserted = await db`
     INSERT INTO factory_request_messages(request_id, direction, source_key, body_text, delivery_status)

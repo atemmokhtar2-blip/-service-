@@ -9,6 +9,7 @@ import { compiled } from './compiled-source.mjs';
 // exercised through the same transpiled copy the runtime uses.
 const {
   agentReplyMarker,
+  activeOwnerThread,
   appendOwnerAnswer,
   appendUserMessage,
   handleOwnerConversation,
@@ -247,6 +248,47 @@ test('a message from an owner with no open request opens one on their active cop
     assert.equal(rows[0].status, 'pending');
     assert.equal(rows[0].payment_source, 'free');
     assert.equal(await openRequestFromMessage(f.db, { ownerTelegramId: 1, text: 'ومحتاج حاجة تانية' }), null);
+  } finally { globalThis.fetch = original; await f.pg.close(); }
+});
+
+test('one owner has exactly one active thread, whichever copy their message comes through', async () => {
+  const f = await fixture();
+  const posts = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    posts.push(String(url));
+    return new Response(JSON.stringify({ id: 6100 + posts.length }), { status: 201 });
+  };
+  try {
+    // His real shape: two copies, two open requests, one person.
+    const first = await f.make(1, 'XV-AAAA1111', 501);
+    await f.pg.query(`UPDATE factory_instances SET template_key='download' WHERE id=$1`, [first.instanceId]);
+    const second = await f.make(1, 'XV-BBBB2222', 501);
+    await f.pg.query(`UPDATE factory_edit_requests SET status='completed' WHERE id=$1`, [first.requestId]);
+    const thread = await activeOwnerThread(f.db, 1);
+    assert.ok(thread);
+    assert.equal(thread.requestId, second.requestId, 'the newest open request is the one thread');
+    // A message arriving through the older copy still continues that thread.
+    const viaOldCopy = await appendUserMessage(f.db, { repo: 'owner/repo', token: 't' }, {
+      instanceId: first.instanceId, text: 'اهلا', sourceMessageId: 'm-1',
+    });
+    assert.equal(viaOldCopy.appended, true);
+    assert.equal(posts.length, 1);
+    assert.ok(posts[0].includes(`/issues/${second.issueNumber}/comments`), 'appended to the one thread, not the copy\'s own request');
+    const onThread = await f.db`SELECT count(*)::int AS n FROM factory_request_messages WHERE request_id=${second.requestId}::uuid AND direction='user'`;
+    assert.equal(Number(onThread[0].n), 1);
+    // Nothing new was opened for the second copy, and the older request stayed closed.
+    const open = await f.db`SELECT count(*)::int AS n FROM factory_edit_requests WHERE owner_telegram_id=1 AND status IN ('pending','in_progress')`;
+    assert.equal(Number(open[0].n), 1, 'exactly one active thread for the owner');
+    // Another owner's copy can never land on his request.
+    const other = await f.make(2, 'XV-CCCC3333', 502);
+    const foreign = await appendUserMessage(f.db, { repo: 'owner/repo', token: 't' }, {
+      instanceId: other.instanceId, text: 'مرحبا', sourceMessageId: 'm-2',
+    });
+    assert.equal(foreign.appended, true);
+    assert.ok(posts[1].includes(`/issues/${other.issueNumber}/comments`));
+    const hisRows = await f.db`SELECT count(*)::int AS n FROM factory_request_messages WHERE request_id=${second.requestId}::uuid`;
+    assert.equal(Number(hisRows[0].n), 1, 'his thread got nothing from the other owner');
   } finally { globalThis.fetch = original; await f.pg.close(); }
 });
 
