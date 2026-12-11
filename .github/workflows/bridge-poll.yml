@@ -1,0 +1,30 @@
+name: Reply bridge poll
+
+# Delivery must not depend on the factory bot receiving a message. GitHub's
+# scheduler is the clock here: every 5 minutes it asks the factory to drain the
+# bridge. The drain is idempotent (one row per comment id, one per message id),
+# so an extra or overlapping run can never send the same reply twice.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ask the factory to drain the reply bridge
+        env:
+          BRIDGE_POLL_URL: ${{ secrets.BRIDGE_POLL_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$BRIDGE_POLL_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "BRIDGE_POLL_URL and CRON_SECRET repository secrets are not set; skipping this tick."
+            exit 0
+          fi
+          status=$(curl -s -o /tmp/out -w '%{http_code}' -H "Authorization: Bearer $CRON_SECRET" "$BRIDGE_POLL_URL")
+          echo "status=$status body=$(head -c 200 /tmp/out)"
+          if [ "$status" != "200" ]; then exit 1; fi

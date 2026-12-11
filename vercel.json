@@ -7,6 +7,9 @@
     "api/intake-cron.ts": {
       "maxDuration": 30
     },
+    "api/bridge-cron.ts": {
+      "maxDuration": 30
+    },
     "api/intake-setup.ts": {
       "maxDuration": 15
     },
