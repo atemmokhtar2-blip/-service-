@@ -492,7 +492,12 @@ export async function appendOwnerAnswer(
   `;
   if (!inserted.length) return { appended: false, reason: "duplicate" };
   const messageRowId = Number(inserted[0].id);
-  const body = [userMessageMarker(requestId, sourceKey), "", quoteCustomerText(clean), ""].join("\n");
+  // The step the owner is in, so the reply fits it: someone picking a template
+  // is not describing an edit.
+  const stage = stageMarker(await ownerStage(db, ownerId));
+  const body = [userMessageMarker(requestId, sourceKey), stage, "", quoteCustomerText(clean), ""]
+    .filter((part, index) => index !== 1 || part)
+    .join("\n");
   try {
     const comment = await githubCall(config, `/repos/${config.repo}/issues/${issueNumber}/comments`, {
       method: "POST",
