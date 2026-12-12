@@ -164,10 +164,10 @@ export async function hasEditDraft(userId: number): Promise<boolean> {
 
 export async function captureEditText(user: TelegramUser, chatId: number, text: string): Promise<void> {
   const clean = prepareDraftText(text).text;
-  if (clean.length < 20 || clean.length > 2000) {
-    await sendMessage(token(), chatId, "اكتب وصفًا من 20 إلى 2000 حرف حتى نقدر نفهم التعديل بدقة.");
-    return;
-  }
+  // Whatever the owner writes is the description. There is no length rule and
+  // no format to follow: the text is read on our side, and the owner is never
+  // asked to phrase it a certain way. Empty text after cleaning is not a draft.
+  if (!clean) return;
   const rows = await sql`
     UPDATE factory_edit_drafts SET request_text=${clean}, updated_at=NOW()
     WHERE telegram_user_id=${user.id} RETURNING instance_id

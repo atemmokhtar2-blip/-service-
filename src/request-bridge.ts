@@ -16,6 +16,7 @@
 import { randomUUID } from "node:crypto";
 import { escapeHtml } from "./html.js";
 import { sanitizeRequestText } from "./intake-gate.js";
+import { ownerStage, stageMarker } from "./owner-stage.js";
 import { sendMessage } from "./telegram.js";
 
 type Query = (strings: TemplateStringsArray, ...values: any[]) => Promise<any[]>;
@@ -421,7 +422,12 @@ export async function appendUserMessage(
   `;
   if (!inserted.length) return { appended: false, reason: "duplicate" };
   const messageRowId = Number(inserted[0].id);
-  const body = [userMessageMarker(requestId, sourceKey), "", quoteCustomerText(clean), ""].join("\n");
+  // Where the owner is in the flow, so the reply fits their step: an owner
+  // picking a template is not asking for an edit.
+  const stage = stageMarker(await ownerStage(db, ownerId));
+  const body = [userMessageMarker(requestId, sourceKey), stage, "", quoteCustomerText(clean), ""]
+    .filter((part, index) => index !== 1 || part)
+    .join("\n");
   try {
     const comment = await githubCall(config, `/repos/${config.repo}/issues/${issueNumber}/comments`, {
       method: "POST",
